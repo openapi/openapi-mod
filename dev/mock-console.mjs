@@ -8,7 +8,10 @@
 // (OPENAPI_USERNAME + OPENAPI_SANDBOX_KEY / OPENAPI_KEY), so the bridge can use
 // it. Without them it hands out a fake token, enough to try the flow.
 //
-//   node dev/mock-console.mjs [--port 8765]
+//   node dev/mock-console.mjs [--port 8765] [--exit-with PID]
+//
+// --exit-with PID: stop when that process is gone (make test-ux passes its
+// shell), so a stand-in never outlives the session that started it.
 //   OPENAPI_MOD_AUTHORIZE_URL=http://127.0.0.1:8765/oauth/authorize
 //   OPENAPI_MOD_TOKEN_URL=http://127.0.0.1:8765/oauth/token
 
@@ -192,6 +195,21 @@ const server = createServer(async (req, res) => {
   }
 });
 
+const watched = Number(process.argv[process.argv.indexOf("--exit-with") + 1]) || 0;
+if (process.argv.includes("--exit-with") && watched) {
+  setInterval(() => {
+    try {
+      process.kill(watched, 0);
+    } catch {
+      process.exit(0);
+    }
+  }, 2000).unref();
+}
+
+server.on("error", (err) => {
+  console.error(err.code === "EADDRINUSE" ? `port ${port} is busy: another mock console is running` : err.message);
+  process.exit(1);
+});
 server.listen(port, "127.0.0.1", () => {
   console.log(`mock console.openapi.com on http://127.0.0.1:${port}`);
   console.log(`  OPENAPI_MOD_AUTHORIZE_URL=http://127.0.0.1:${port}/oauth/authorize`);

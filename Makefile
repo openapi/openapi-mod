@@ -21,8 +21,12 @@ MOCK_PORT ?= 8765
 ifeq ($(CONSOLE),mock)
 CONSOLE_ENV := OPENAPI_MOD_AUTHORIZE_URL=http://127.0.0.1:$(MOCK_PORT)/oauth/authorize \
                OPENAPI_MOD_TOKEN_URL=http://127.0.0.1:$(MOCK_PORT)/oauth/token
-START_MOCK  := node $(ROOT)/dev/mock-console.mjs --port $(MOCK_PORT) > $(UX)/mock-console.log 2>&1 & MOCK=$$!; \
-               trap 'kill $$MOCK 2>/dev/null' EXIT INT TERM; sleep 0.3;
+# A stand-in left over from an earlier run would answer with old pages: stop
+# it first. The new one stops by itself when this shell goes away.
+START_MOCK  := pkill -f "^node [^ ]*dev/mock-console.mjs --port $(MOCK_PORT)( |$$)" 2>/dev/null; sleep 0.3; \
+               node $(ROOT)/dev/mock-console.mjs --port $(MOCK_PORT) --exit-with $$$$ > $(UX)/mock-console.log 2>&1 & MOCK=$$!; \
+               trap 'kill $$MOCK 2>/dev/null' EXIT INT TERM; sleep 0.5; \
+               kill -0 $$MOCK 2>/dev/null || { echo "✗ mock console did not start:"; cat $(UX)/mock-console.log; exit 1; };
 else
 CONSOLE_ENV :=
 START_MOCK  :=
