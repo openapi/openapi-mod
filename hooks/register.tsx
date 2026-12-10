@@ -48,7 +48,7 @@ let timer: Timer | undefined
 const host = (env: OpenapiEnv, service: 'oauth' | 'ai') => `${env === 'sandbox' ? 'test.' : ''}${service}.openapi.com`
 const euro = (n: number) => `€ ${n.toFixed(n > 0 && n < 0.1 ? 4 : 2)}`
 const tokens = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n))
-const envLabel = (env: OpenapiEnv) => (env === 'sandbox' ? 'sandbox' : 'produzione')
+const envLabel = (env: OpenapiEnv) => (env === 'sandbox' ? 'sandbox' : 'production')
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 function base64(text: string): string {
@@ -126,7 +126,7 @@ async function oauthCall($: EngineInterface, env: OpenapiEnv, auth: string, meth
     json = { success: false, message: `HTTP ${res.status}` }
   }
   if (!res.ok || json.success === false) {
-    const why = res.status === 401 ? 'email o API key non accettate' : json.message || `HTTP ${res.status}`
+    const why = res.status === 401 ? 'email or API key not accepted' : json.message || `HTTP ${res.status}`
     throw new Error(why)
   }
   return json.data
@@ -145,7 +145,7 @@ async function setMode($: EngineInterface, patch: Partial<Mode>) {
 async function openLogin($: EngineInterface, env: OpenapiEnv) {
   const email = (await $.env.get('OPENAPI_USERNAME')) ?? (await $.env.get('OPENAPI_EMAIL')) ?? ''
   await setLogin($, { step: 'email', env, email, lines: [], error: null })
-  await $.ui.open({ id: LOGIN_PANE, title: `Openapi® · accesso (${envLabel(env)})`, focus: true, closeOnEscape: true })
+  await $.ui.open({ id: LOGIN_PANE, title: `Openapi® · sign in (${envLabel(env)})`, focus: true, closeOnEscape: true })
 }
 
 async function runLogin($: EngineInterface, env: OpenapiEnv, email: string, apiKey: string) {
@@ -154,19 +154,19 @@ async function runLogin($: EngineInterface, env: OpenapiEnv, email: string, apiK
   try {
     const auth = base64(`${email}:${apiKey}`)
     const wallet = (await oauthCall($, env, auth, 'GET', '/wallet')) as { credit?: number } | null
-    await say(`✓ Account verificato · wallet ${euro(wallet?.credit ?? 0)}`)
+    await say(`✓ Account verified · wallet ${euro(wallet?.credit ?? 0)}`)
 
     const wanted = [`POST:${host(env, 'ai')}/chat`, `DELETE:${host(env, 'ai')}/chat`]
     try {
       const list = ((await oauthCall($, env, auth, 'GET', '/scopes?limit=5000')) ?? []) as Array<string | { scope?: string }>
       const names = list.map(s => (typeof s === 'string' ? s : s.scope ?? ''))
       if (!wanted.some(w => names.includes(w))) {
-        throw new Error(`il tuo account non ha ancora accesso a ${host(env, 'ai')}/chat: attiva il servizio AI su console.openapi.com`)
+        throw new Error(`your account has no access to ${host(env, 'ai')}/chat yet: enable the AI service at console.openapi.com`)
       }
-      await say('✓ Servizio AI Chat attivo')
+      await say('✓ AI Chat service enabled')
     } catch (err) {
-      if (String((err as Error).message).includes('servizio AI')) throw err
-      await say('… elenco delle scope non disponibile, provo comunque')
+      if (String((err as Error).message).includes('AI service')) throw err
+      await say('… could not list scopes, trying anyway')
     }
 
     const created = (await oauthCall($, env, auth, 'POST', '/tokens', {
@@ -182,7 +182,7 @@ async function runLogin($: EngineInterface, env: OpenapiEnv, email: string, apiK
       expireAt: created.expireAt,
       createdAt: new Date().toISOString(),
     })
-    await say(`✓ Token creato (${created.token.slice(0, 4)}…${created.token.slice(-4)}), valido 30 giorni`)
+    await say(`✓ Token created (${created.token.slice(0, 4)}…${created.token.slice(-4)}), valid for 30 days`)
     await setLogin($, { step: 'done' })
   } catch (err) {
     await setLogin($, { step: 'error', error: (err as Error).message })
@@ -207,7 +207,7 @@ async function startBridge($: EngineInterface, env: OpenapiEnv) {
   const deadline = Date.now() + 15_000
   while (Date.now() < deadline) {
     const piece = await $.process.read({ token: child, as: 'text' })
-    if ('exit' in piece) throw new Error(err.trim().split('\n').pop() || 'il bridge si è chiuso subito')
+    if ('exit' in piece) throw new Error(err.trim().split('\n').pop() || 'the bridge exited at once')
     if (!('text' in piece)) continue
     if (piece.stream === 'stderr') err += piece.text
     else out += piece.text
@@ -218,7 +218,7 @@ async function startBridge($: EngineInterface, env: OpenapiEnv) {
       return
     }
   }
-  throw new Error('il bridge non è partito in tempo')
+  throw new Error('the bridge did not start in time')
 }
 
 async function stopBridge($: EngineInterface) {
@@ -247,10 +247,10 @@ async function refreshUsage($: EngineInterface) {
     if (!res.ok) return
     const u = JSON.parse(res.text) as Usage
     await update($, usage, () => u)
-    const warn = u.lastError ? ' · ⚠ ultima richiesta fallita' : ''
-    $.ui.status(`Openapi · ${bridge.env === 'sandbox' ? 'sandbox' : chosenModel} · ${euro(u.cost)} stimati${warn}`)
+    const warn = u.lastError ? ' · ⚠ last request failed' : ''
+    $.ui.status(`Openapi · ${bridge.env === 'sandbox' ? 'sandbox' : chosenModel} · ${euro(u.cost)} est.${warn}`)
   } catch {
-    $.ui.status('Openapi · bridge non raggiungibile')
+    $.ui.status('Openapi · bridge not answering')
   }
 }
 
@@ -273,12 +273,12 @@ async function activate($: EngineInterface) {
     await refreshUsage($)
     $.ui.toast(
       m.env === 'sandbox'
-        ? 'Openapi attivo (sandbox): le risposte sono sempre lo stesso testo di prova.'
-        : `Openapi attivo: ${m.model}, addebitato sul tuo wallet.`,
+        ? 'Openapi on (sandbox): every answer is the same sample text.'
+        : `Openapi on: ${m.model}, billed to your wallet.`,
     )
   } catch (err) {
     await setMode($, { isActive: false, busy: null })
-    $.ui.toast(`Openapi non si è avviato: ${(err as Error).message}`)
+    $.ui.toast(`Openapi did not start: ${(err as Error).message}`)
   }
 }
 
@@ -288,7 +288,7 @@ async function deactivate($: EngineInterface) {
   await stopBridge($)
   await setMode($, { isActive: false, busy: null })
   $.ui.status(undefined)
-  $.ui.toast('Di nuovo su Anthropic.')
+  $.ui.toast('Back on Anthropic.')
 }
 
 // -------------------------------------------------------------------- menu
@@ -302,16 +302,16 @@ async function ask($: EngineInterface, question: string, options: string[]): Pro
 }
 
 async function chooseModel($: EngineInterface) {
-  const picked = await ask($, 'Quale modello Openapi vuoi usare? (Altro: scrivi uno tra ' + MODELS.slice(4).join(', ') + ')', MODELS.slice(0, 4))
+  const picked = await ask($, 'Which Openapi model? (Other: type one of ' + MODELS.slice(4).join(', ') + ')', MODELS.slice(0, 4))
   if (!picked) return
   const model = MODELS.find(m => m === picked.trim())
   if (!model) {
-    $.ui.toast(`Modello sconosciuto: ${picked}`)
+    $.ui.toast(`Unknown model: ${picked}`)
     return
   }
   chosenModel = model
   await setMode($, { model })
-  $.ui.toast(`Modello Openapi: ${model}`)
+  $.ui.toast(`Openapi model: ${model}`)
   await refreshUsage($)
 }
 
@@ -319,40 +319,40 @@ async function showCost($: EngineInterface) {
   await refreshUsage($)
   const u = await read($, usage)
   if (!u) {
-    $.ui.toast('Nessuna richiesta a Openapi in questa sessione.')
+    $.ui.toast('No Openapi requests in this session yet.')
     return
   }
   const lines = [
     `Openapi® · ${envLabel(u.env as OpenapiEnv)} · ${chosenModel}`,
-    `spesa stimata ${euro(u.cost)} · ${u.requests} richieste${u.failedRequests ? ` (${u.failedRequests} fallite)` : ''}`,
-    `token ${tokens(u.inputTokens)} in (${tokens(u.cachedInputTokens)} in cache) · ${tokens(u.outputTokens)} out`,
-    `chiamate a tool ${u.toolCalls}${u.toolParseFailures ? ` · ${u.toolParseFailures} illeggibili` : ''}`,
+    `estimated spend ${euro(u.cost)} · ${u.requests} requests${u.failedRequests ? ` (${u.failedRequests} failed)` : ''}`,
+    `tokens ${tokens(u.inputTokens)} in (${tokens(u.cachedInputTokens)} cached) · ${tokens(u.outputTokens)} out`,
+    `tool calls ${u.toolCalls}${u.toolParseFailures ? ` · ${u.toolParseFailures} unreadable` : ''}`,
   ]
-  if (u.lastError) lines.push(`ultimo errore: ${u.lastError}`)
+  if (u.lastError) lines.push(`last error: ${u.lastError}`)
   $.ui.log(lines.join('\n'))
 }
 
 async function accountMenu($: EngineInterface) {
   const m = await read($, mode)
   const other: OpenapiEnv = m.env === 'sandbox' ? 'production' : 'sandbox'
-  const choice = await ask($, `Account Openapi (${envLabel(m.env)}): cosa vuoi fare?`, [
-    `Passa a ${envLabel(other)}`,
-    'Accedi di nuovo',
-    'Esci (dimentica il token)',
-    'Annulla',
+  const choice = await ask($, `Openapi account (${envLabel(m.env)}): what do you want to do?`, [
+    `Switch to ${envLabel(other)}`,
+    'Sign in again',
+    'Sign out (forget the token)',
+    'Cancel',
   ])
-  if (!choice || choice === 'Annulla') return
-  if (choice.startsWith('Passa a')) {
+  if (!choice || choice === 'Cancel') return
+  if (choice.startsWith('Switch to')) {
     const wasActive = m.isActive
     if (wasActive) await deactivate($)
     await setMode($, { env: other })
-    $.ui.toast(`Ambiente Openapi: ${envLabel(other)}`)
+    $.ui.toast(`Openapi environment: ${envLabel(other)}`)
     if (wasActive) await activate($)
-  } else if (choice === 'Accedi di nuovo') await openLogin($, m.env)
-  else if (choice.startsWith('Esci')) {
+  } else if (choice === 'Sign in again') await openLogin($, m.env)
+  else if (choice.startsWith('Sign out')) {
     if (m.isActive) await deactivate($)
     await removeCredentials($, m.env)
-    $.ui.toast(`Token ${envLabel(m.env)} dimenticato. Puoi revocarlo da console.openapi.com.`)
+    $.ui.toast(`${envLabel(m.env)} token forgotten. You can revoke it at console.openapi.com.`)
   }
 }
 
@@ -360,29 +360,29 @@ async function openMenu($: EngineInterface) {
   const m = await read($, mode)
   if (m.busy) return
   if (!(await hasToken($, m.env))) {
-    const choice = await ask($, 'Usa Openapi® come provider di Claude Code: prima accedi con il tuo account.', [
-      'Accedi a Openapi',
-      'Accedi alla sandbox (gratis, risposte di prova)',
-      'Annulla',
+    const choice = await ask($, 'Use Openapi® as the provider for Claude Code: sign in with your account first.', [
+      'Sign in to Openapi',
+      'Sign in to the sandbox (free, sample answers)',
+      'Cancel',
     ])
-    if (choice === 'Accedi a Openapi') await openLogin($, 'production')
-    else if (choice?.startsWith('Accedi alla sandbox')) {
+    if (choice === 'Sign in to Openapi') await openLogin($, 'production')
+    else if (choice?.startsWith('Sign in to the sandbox')) {
       await setMode($, { env: 'sandbox' })
       await openLogin($, 'sandbox')
     }
     return
   }
   const options = m.isActive
-    ? ['Torna ad Anthropic', `Cambia modello (${m.model})`, 'Costi della sessione', 'Account e ambiente']
-    : ['Usa Openapi come provider', `Cambia modello (${m.model})`, 'Account e ambiente', 'Annulla']
-  const status = m.isActive ? `attivo su ${envLabel(m.env)}` : `spento, sei su Anthropic`
-  const choice = await ask($, `Openapi® è ${status}. Cosa vuoi fare?`, options)
-  if (!choice || choice === 'Annulla') return
-  if (choice === 'Usa Openapi come provider') await activate($)
-  else if (choice === 'Torna ad Anthropic') await deactivate($)
-  else if (choice.startsWith('Cambia modello')) await chooseModel($)
-  else if (choice === 'Costi della sessione') await showCost($)
-  else if (choice === 'Account e ambiente') await accountMenu($)
+    ? ['Back to Anthropic', `Change model (${m.model})`, 'Session cost', 'Account and environment']
+    : ['Use Openapi as provider', `Change model (${m.model})`, 'Account and environment', 'Cancel']
+  const status = m.isActive ? `on (${envLabel(m.env)})` : `off: you are on Anthropic`
+  const choice = await ask($, `Openapi® is ${status}. What do you want to do?`, options)
+  if (!choice || choice === 'Cancel') return
+  if (choice === 'Use Openapi as provider') await activate($)
+  else if (choice === 'Back to Anthropic') await deactivate($)
+  else if (choice.startsWith('Change model')) await chooseModel($)
+  else if (choice === 'Session cost') await showCost($)
+  else if (choice === 'Account and environment') await accountMenu($)
 }
 
 // ---------------------------------------------------------------- register
@@ -391,7 +391,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'openapi',
-      description: 'Openapi® AI: apre il menu (accesso, attiva/disattiva, modello, costi). Anche: on | off | login | status',
+      description: 'Openapi® AI: open the menu (sign in, on/off, model, cost). Also: on | off | login | status',
     })
     // A reload loses the bridge: start again from Anthropic.
     const m = await read($, mode)
@@ -399,7 +399,7 @@ export const register: Register = on => {
     chosenModel = m.model
     await setMode($, { env: startEnv, isActive: false, busy: null })
     if (!(await hasToken($, startEnv))) {
-      $.ui.toast('Novità: clicca (>_) in basso a destra, o scrivi /openapi, per usare Openapi® come provider.', { timeoutMs: 8000 })
+      $.ui.toast('New: click (>_) at the bottom right, or type /openapi, to use Openapi® as your provider.', { timeoutMs: 8000 })
     }
     return next(e)
   })
@@ -473,11 +473,11 @@ export const register: Register = on => {
     const intro = (
       <Box flexDirection="column" marginBottom={1}>
         <Text bold color={PURPLE}>
-          (&gt;_) Accedi a Openapi® ({where})
+          (&gt;_) Sign in to Openapi® ({where})
         </Text>
-        <Text dimColor>La API key serve una volta sola, per creare un token valido solo per la chat AI.</Text>
-        <Text dimColor>Viene salvato solo il token, mai la chiave, e niente di questo entra nella conversazione.</Text>
-        <Text dimColor>Email e API key{s.env === 'sandbox' ? ' di sandbox' : ''}: console.openapi.com → API keys</Text>
+        <Text dimColor>Your API key is used once, to create a token that only works for the AI Chat API.</Text>
+        <Text dimColor>Only the token is saved, never the key, and none of this enters the conversation.</Text>
+        <Text dimColor>Email and {s.env === 'sandbox' ? 'sandbox ' : ''}API key: console.openapi.com → API keys</Text>
       </Box>
     )
     if (s.step === 'email') {
@@ -487,7 +487,7 @@ export const register: Register = on => {
           <Input
             key="openapi-email"
             label="Email"
-            placeholder="la tua email Openapi"
+            placeholder="your Openapi email"
             value={s.email}
             autoFocus
             onSubmit={value => void setLogin($, { email: value.trim(), step: value.trim() ? 'key' : 'email' })}
@@ -502,12 +502,12 @@ export const register: Register = on => {
           <Text>Email: {s.email}</Text>
           <Input
             key="openapi-apikey"
-            label={s.env === 'sandbox' ? 'API key di sandbox' : 'API key'}
-            placeholder="incolla la chiave e premi Invio"
+            label={s.env === 'sandbox' ? 'Sandbox API key' : 'API key'}
+            placeholder="paste the key and press Enter"
             autoFocus
             onSubmit={value => void (value.trim() && runLogin($, s.env, s.email, value.trim()))}
           />
-          <Button key="openapi-back" label="Indietro" onPress={() => void setLogin($, { step: 'email' })} />
+          <Button key="openapi-back" label="Back" onPress={() => void setLogin($, { step: 'email' })} />
         </Box>
       )
     }
@@ -533,8 +533,8 @@ export const register: Register = on => {
           {intro}
           {lines}
           <Text color="red">✗ {s.error}</Text>
-          <Button key="openapi-retry" label="Riprova" onPress={() => void setLogin($, { step: 'key', lines: [], error: null })} />
-          <Button key="openapi-close" label="Chiudi" onPress={() => void $.ui.close({ id: LOGIN_PANE })} />
+          <Button key="openapi-retry" label="Try again" onPress={() => void setLogin($, { step: 'key', lines: [], error: null })} />
+          <Button key="openapi-close" label="Close" onPress={() => void $.ui.close({ id: LOGIN_PANE })} />
         </Box>
       )
     }
@@ -543,11 +543,11 @@ export const register: Register = on => {
         {intro}
         {lines}
         <Text color="green" bold>
-          Accesso completato.
+          Signed in.
         </Text>
         <Button
           key="openapi-activate"
-          label="Usa Openapi adesso"
+          label="Use Openapi now"
           onPress={() =>
             void (async () => {
               await $.ui.close({ id: LOGIN_PANE })
@@ -556,7 +556,7 @@ export const register: Register = on => {
             })()
           }
         />
-        <Button key="openapi-done" label="Più tardi" onPress={() => void $.ui.close({ id: LOGIN_PANE })} />
+        <Button key="openapi-done" label="Later" onPress={() => void $.ui.close({ id: LOGIN_PANE })} />
       </Box>
     )
   })
@@ -566,21 +566,21 @@ export const register: Register = on => {
     const m = await read($, mode)
     if (sub === 'on') {
       await activate($)
-      return { text: m.isActive ? 'Openapi era già attivo.' : 'Attivazione di Openapi…' }
+      return { text: m.isActive ? 'Openapi was already on.' : 'Turning Openapi on…' }
     }
     if (sub === 'off') {
       if (m.isActive) await deactivate($)
-      return { text: 'Claude Code usa di nuovo Anthropic.' }
+      return { text: 'Claude Code is back on Anthropic.' }
     }
     if (sub === 'login') {
       await openLogin($, e.args.includes('sandbox') ? 'sandbox' : m.env)
-      return { text: 'Accesso a Openapi: compila il pannello.' }
+      return { text: 'Openapi sign-in: fill in the pane.' }
     }
     if (sub === 'status') {
       await showCost($)
-      return { text: m.isActive ? `Openapi attivo (${envLabel(m.env)}, ${m.model}).` : 'Openapi spento: sei su Anthropic.' }
+      return { text: m.isActive ? `Openapi is on (${envLabel(m.env)}, ${m.model}).` : 'Openapi is off: you are on Anthropic.' }
     }
     void openMenu($)
-    return { text: 'Menu Openapi®.' }
+    return { text: 'Openapi® menu.' }
   })
 }

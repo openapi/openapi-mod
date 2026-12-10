@@ -60,9 +60,9 @@ Click it (or type `/openapi`) and a menu opens:
 
 | When | Menu |
 | --- | --- |
-| First time | **Accedi a Openapi** · **Accedi alla sandbox** · Annulla |
-| Signed in, Openapi off | **Usa Openapi come provider** · Cambia modello · Account e ambiente · Annulla |
-| Openapi on | **Torna ad Anthropic** · Cambia modello · Costi della sessione · Account e ambiente |
+| First time | **Sign in to Openapi** · **Sign in to the sandbox** · Cancel |
+| Signed in, Openapi off | **Use Openapi as provider** · Change model · Account and environment · Cancel |
+| Openapi on | **Back to Anthropic** · Change model · Session cost · Account and environment |
 
 - **Sign-in** opens a pane inside Claude Code: email, API key, done. The key is used once to create a token limited to the AI Chat API. Only that token is saved, and nothing of it enters the conversation.
 - **Use Openapi** switches the provider mid-session: from the next message, Claude Code's model requests go to the Openapi® AI Chat API and are billed to your wallet. The badge turns to `(>_) Openapi`, and the status line shows the estimated cost.
