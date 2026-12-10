@@ -14,6 +14,9 @@
 ---
 
 <div align="center">
+  <a href="https://openapi.com/">
+    <img alt="Openapi Mod for Claude Code" src=".github/assets/images/repo-header-a4.png">
+  </a>
 
   <h1>🧩 Openapi® Mod for Claude Code</h1>
   <h4>Run the <a href="https://claude.com/claude-code">Claude Code</a> harness on top of the <a href="https://openapi.com/">Openapi®</a> AI Chat API</h4>
@@ -79,6 +82,7 @@ We think [Claude Code](https://claude.com/claude-code) is the best **agent harne
 
 ## Related projects
 
+- [openapi-pi](https://github.com/openapi/openapi-pi): the same idea as a Pi package
 - [openapi-cli](https://github.com/openapi/openapi-cli): CLI and token manager for Openapi®
 - [get-started-with-oauth-v2](https://github.com/openapi/get-started-with-oauth-v2): cURL examples for every OAuth v2 endpoint
 - [mcp-server](https://github.com/openapi/mcp-server): Openapi® APIs as MCP tools
