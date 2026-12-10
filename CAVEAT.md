@@ -1,70 +1,71 @@
-# ⚠️ Caveats: why this is not built yet
+# ⚠️ Caveats
 
-The goal is to run **Claude Code** as the harness, with every model request served and billed by the **Openapi® AI Chat API**. We studied both sides, and today the gap between them is too wide for a bridge that works reliably. This file explains why, and what would unblock it.
+openapi-mod runs Claude Code on the **Openapi® AI Chat API**. The code works end to end: guided login, the local bridge, streaming, tool emulation and the Claude Code mod. This file lists what still stands in the way of real use, most serious first, and what the Openapi® AI team can do about each item.
 
----
-
-## 1. The Chat API has no tool calling
-
-Claude Code is an agent. On almost every turn the model asks to *use a tool*: read a file, run a command or edit some code. The harness runs the tool and sends the result back. This happens through structured `tool_use` and `tool_result` blocks in the [Anthropic Messages API](https://docs.claude.com/en/api/messages).
-
-The Openapi® Chat API takes one plain `message` string and returns one `answer` string. There is no field for tool definitions, tool calls or tool results.
-
-**A workaround exists, and we do not want it.** The bridge could describe the tools in the prompt as text, ask the model to answer in an invented format such as `<tool name="Bash">…</tool>`, and parse that format back out. Doing so would:
-
-- make every tool call depend on the model obeying a format it was never trained on;
-- break as soon as the answer contains code that looks like that format;
-- lose parallel tool calls, image results and the guarantees of structured outputs.
-
-That would be a toy, not "the best harness".
-
-## 2. Sessions live on the server, and Claude Code resends the history
-
-`POST /chat/{session}` keeps the conversation on Openapi's side. Claude Code instead sends the **whole conversation on every request**: system prompt, tool schemas and all messages, often tens of thousands of tokens. The harness edits that history freely, by compacting it, rewinding it or forking subagents from it.
-
-The bridge has two choices, and neither is good:
-
-- **A new session on every request.** It then sends the full context as a single message every time. That costs the most, and `454` rejects a message bigger than the model's `maxInputTokens`.
-- **Reuse a session.** It then has to keep the server's history in step with the one Claude Code holds. The two drift apart after any compaction or rewind.
-
-## 3. No system prompt and no message roles
-
-Claude Code relies on a long **system prompt** and on separate `user` and `assistant` turns. The Chat API has neither a `system` field nor roles. Everything would have to be folded into one user message, so the model would follow the harness's instructions less reliably.
-
-## 4. A hard limit of 120 seconds per request
-
-One request lasts at most 120 seconds. After that the answer comes back with `truncated: true`. Agentic turns with extended thinking, long edits or large files often take longer. A truncated tool call cannot be run, so the turn fails half-way.
-
-## 5. The streaming format is not Anthropic's
-
-The Chat API streams Server-Sent Events in its own shape. Claude Code expects Anthropic streaming events: `message_start`, `content_block_delta`, `message_stop`. The bridge can translate text deltas, but there is nothing to translate tool-use or thinking deltas from (see point 1).
-
-## 6. Only coarse control over caching and models
-
-Claude Code relies on **prompt caching**, `cache_control` breakpoints on the system prompt and tools, to keep long sessions cheap and fast. The Chat API reports `cachedInputTokens` but offers no control over cache breakpoints. Claude Code also sends small side requests to a fast model, for titles, summaries and classifiers. The bridge would have to map each of those onto an allowed Openapi® model, and `451` rejects a model that is not allowed.
-
-## 7. A mod cannot replace the model on its own
-
-Claude Code mods (plugins) can add commands, tools, panes and status lines, and they can make their own model calls. They **cannot** change the endpoint that the main agent loop talks to. A separate local process set through `ANTHROPIC_BASE_URL` would always be needed. So the "mod" alone could not deliver the experience. It could only guide authentication and launch the bridge.
+> [!NOTE]
+> The tests were run on 10 December 2026 against the sandbox (`test.ai.openapi.com`), RAG Management API 1.4.1. In the sandbox the model is not called: every answer is the same sample text.
 
 ---
 
-## What would unblock it
+## 1. ⛔ The firewall rejects Claude Code's prompts
 
-Any one of these would let us build the bridge properly, in order of preference:
+A web application firewall (Google Cloud Armor, OWASP rules) sits in front of `ai.openapi.com`. Before the request reaches the Chat API, it answers **`403 Forbidden` with an HTML page** whenever the message *looks like* an attack:
 
-1. **An Anthropic-compatible endpoint** on `ai.openapi.com`, for example `POST /v1/messages`, authenticated with the Openapi® Bearer token. Claude Code could then point at it with `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN`, and **no bridge would be needed**. The mod would only handle login and show cost.
-2. **A stateless chat mode with structure:** `system`, a `messages[]` array with roles, `tools[]`, and `tool_use` and `tool_result` content blocks.
-3. **A request limit longer than 120 seconds,** or streaming that can be resumed, for long agentic turns.
+| Text in the message | Result |
+| --- | --- |
+| 400 KB of plain prose | ✅ 200 |
+| `<system>`, `<script>` tags | ✅ 200 |
+| `run: cat /etc/passwd` | ⛔ 403 |
+| `SELECT * FROM users WHERE id = 1 OR 1=1` | ⛔ 403 |
+| `git commit -m "$(cat <<EOF` | ⛔ 403 |
 
-## What we can already do
+A coding agent's prompt is full of exactly this: shell commands, file paths, SQL and code. Claude Code's own system prompt already includes `$(cat <<EOF`, so **every Claude Code request is blocked** before the model sees it. The bridge recognises the HTML 403 and tells Claude Code to stop, so it does not retry.
 
-The authentication half is ready to build today:
+**What would fix it:** an exception for `POST /chat` and `POST /chat/{session}` in the OWASP rules (LFI, RCE, SQLi). The endpoint already requires a Bearer token, and its content is meant to be arbitrary text sent to a language model. Any chat client that sends code hits the same wall, not only openapi-mod.
 
-- guided token creation through `POST https://oauth.openapi.com/tokens` with the scope `POST:ai.openapi.com/chat`;
-- sandbox and production switching (`test.` prefix);
-- wallet credit and per-request cost (`cost.total`) in the Claude Code status line.
+We chose **not** to work around the firewall from the client, for example by encoding the message. It is a security control of Openapi's own infrastructure, so the Openapi® team should decide on it rather than a client bypassing it.
 
-When the Chat API gains one of the features above, this repository will move from **coming soon** to a working mod.
+## 2. 🟠 Tools are emulated in the text
 
-*Last reviewed: December 2026, against RAG Management API 1.4.1 (OAS 3.0).*
+Claude Code is an agent: it asks for tools (read a file, run a command, edit code) as structured `tool_use` blocks, and gets `tool_result` blocks back. The Chat API accepts one `message` string and returns one `answer` string, with no fields for tools.
+
+openapi-mod emulates tools in the text:
+
+- The message carries the tool list (name, description, JSON schema) and a short protocol: *write `<tool_call>{"name": …, "input": …}</tool_call>` and stop*.
+- The bridge finds those blocks in the answer and turns them into real `tool_use` blocks for Claude Code. Results go back to the model as `<tool_result>` blocks in the next message.
+- The parser is tolerant. It accepts code fences, raw newlines inside JSON strings, and `arguments` in place of `input`. It ignores any result the model invents after a call. When a call names an unknown tool, Claude Code's own error reaches the model, which can correct itself.
+
+This works, but it is less reliable than native tool calling. The model may get the format wrong, nothing checks the arguments against the schema before Claude Code does, and every turn pays for the tool list in input tokens. The models behind the Chat API (`claude-*`, `gpt-*`, `gemini-*`) all support native tool calling: the endpoint just does not expose it.
+
+**What would fix it:** pass `tools`, `tool_use` and `tool_result` through `/chat`. Better still, offer an Anthropic-compatible `POST /v1/messages` or an OpenAI-compatible `POST /v1/chat/completions` endpoint. The bridge would then shrink to almost nothing, or disappear.
+
+## 3. 🟠 One stateless request at a time
+
+Claude Code sends the whole conversation on every request, and edits it freely (compaction, rewind, subagents). Server-side sessions cannot follow those edits, so the bridge opens a **new session for each request**, sends the full context, and deletes the session afterwards. As a result:
+
+- The long, fixed part of the prompt (system prompt and tools) goes first, so the provider's cache can serve it (`cachedInputTokens`), but the bridge has no control over cache breakpoints.
+- Very long contexts hit `454` (the message exceeds the model's `maxInputTokens`). The bridge reports it as *prompt is too long*, and `/compact` helps.
+- There are no `system` field and no message roles: everything travels as tagged text inside one user message.
+
+**What would fix it:** a stateless mode with `system` and a `messages[]` array (point 2 would bring it).
+
+## 4. 🟡 120 seconds per request
+
+A request lasts at most 120 seconds. After that the answer comes back with `truncated: true`, which the bridge reports as `max_tokens`. A tool call cut off half-way cannot be run, so very long single answers may need a retry.
+
+## 5. 🟡 Things the bridge cannot carry
+
+- **Images and documents** in the conversation are replaced by a placeholder, because the Chat API takes text only.
+- **Extended thinking** is not available, because the Chat API returns only the final answer.
+- **Claude Code's server-side tools** (web search, web fetch on Anthropic's side) are left out.
+- **Cost figures** in the status line are estimates added up from each `cost.total`. Your Openapi® wallet is the authority.
+
+---
+
+## What we ask the Openapi® AI team
+
+1. **Exempt `/chat` from the firewall's OWASP rules.** This unblocks openapi-mod today, with tools emulated.
+2. **Pass native tool calling through `/chat`** (`tools`, `tool_use`, `tool_result`), or add a `/v1/messages` endpoint compatible with Anthropic.
+3. **Add a stateless mode** with `system` and `messages[]`.
+
+With item 1, openapi-mod becomes usable. With item 2, it becomes as reliable as Claude Code on Anthropic's own API, billed to the Openapi® wallet.

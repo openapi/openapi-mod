@@ -1,0 +1,31 @@
+{
+  "name": "openapi-mod",
+  "version": "0.1.0",
+  "description": "Run Claude Code on the Openapi® AI Chat API: guided token login, local bridge with tool emulation, and a Claude Code mod for cost and status.",
+  "type": "module",
+  "bin": {
+    "openapi-claude": "cli/openapi-claude.mjs"
+  },
+  "files": [
+    "cli/",
+    "src/",
+    "hooks/",
+    ".claude-plugin/plugin.json",
+    "README.md",
+    "CAVEAT.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=18.17"
+  },
+  "keywords": ["openapi", "claude-code", "claude-code-plugin", "anthropic", "llm", "ai-agents"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/openapi/openapi-mod.git"
+  },
+  "homepage": "https://github.com/openapi/openapi-mod#readme",
+  "license": "MIT"
+}
