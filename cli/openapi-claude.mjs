@@ -33,6 +33,7 @@ function parseArgs(argv) {
     if (a === "--") { opts.passthrough = argv.slice(i + 1); break; }
     if (a === "--sandbox") opts.sandbox = true;
     else if (a === "--debug") opts.debug = true;
+    else if (a === "--json") opts.json = true;
     else if (a === "--help" || a === "-h") opts.help = true;
     else if (["--model", "--small-model", "--max-credit", "--port", "--budget", "--ttl", "--email"].includes(a)) opts[a.slice(2).replace(/-(\w)/g, (_, x) => x.toUpperCase())] = argv[++i];
     else if (opts._.length === 0 && COMMANDS.includes(a)) opts._.push(a);
@@ -234,7 +235,12 @@ function startBridge(opts, { port = 0, localToken }) {
 
 async function bridgeOnly(opts) {
   const localToken = process.env.OPENAPI_MOD_BRIDGE_TOKEN || randomBytes(16).toString("hex");
-  const b = await startBridge(opts, { port: Number(opts.port || 8787), localToken });
+  const b = await startBridge(opts, { port: Number(opts.port ?? 8787), localToken });
+  if (opts.json) {
+    // Machine-readable start line, read by the Claude Code mod.
+    process.stdout.write(JSON.stringify({ url: b.url, env: b.env, model: b.model }) + "\n");
+    return;
+  }
   console.log(`${green("openapi-mod bridge")} on ${b.url} (${b.env}, ${b.model})`);
   console.log(dim(`log: ${b.logFile}\n`));
   console.log("Point Claude Code at it:");

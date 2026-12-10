@@ -14,3 +14,7 @@ yarn-error.log
 # Secrets
 .env
 .env.*
+
+# make test-ux state, fixture build output
+.ux/
+fixtures/*/target/

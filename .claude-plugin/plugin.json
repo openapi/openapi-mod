@@ -1,10 +1,19 @@
 {
   "name": "openapi-mod",
   "version": "0.1.0",
-  "description": "Claude Code on the Openapi® AI Chat API: spending in the status line and an /openapi command for status, login and models.",
-  "author": { "name": "Openapi®", "url": "https://openapi.com" },
+  "description": "Openapi® AI as a switchable provider for Claude Code: a (>_) badge beside the prompt opens a menu to sign in, turn Openapi on or off, pick the model and see the cost.",
+  "author": {
+    "name": "Openapi®",
+    "url": "https://openapi.com"
+  },
   "homepage": "https://github.com/openapi/openapi-mod",
   "repository": "https://github.com/openapi/openapi-mod",
   "license": "MIT",
-  "keywords": ["openapi", "ai", "llm", "billing"]
+  "keywords": [
+    "openapi",
+    "ai",
+    "llm",
+    "billing"
+  ],
+  "types": "./types/index.d.ts"
 }

@@ -10,6 +10,7 @@
 // whole history), and the session is deleted once the answer is in.
 
 import { createServer } from "node:http";
+import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -75,7 +76,24 @@ function msgId() {
 async function readBody(req) {
   const chunks = [];
   for await (const c of req) chunks.push(c);
-  return Buffer.concat(chunks).toString("utf8");
+  let buf = Buffer.concat(chunks);
+  const encoding = String(req.headers["content-encoding"] || "").toLowerCase();
+  if (encoding === "gzip") buf = gunzipSync(buf);
+  else if (encoding === "deflate") buf = inflateSync(buf);
+  else if (encoding === "br") buf = brotliDecompressSync(buf);
+  else if (encoding && encoding !== "identity") throw new BadRequest(`unsupported content-encoding ${encoding}`);
+  return buf.toString("utf8");
+}
+
+class BadRequest extends Error {}
+
+async function readJsonBody(req) {
+  const text = await readBody(req);
+  try {
+    return JSON.parse(text || "{}");
+  } catch {
+    throw new BadRequest("request body is not JSON");
+  }
 }
 
 function sendJson(res, status, obj) {
@@ -110,16 +128,19 @@ export function createBridge({ token, env = "production", model, smallModel, max
     return bearer === localToken || h["x-api-key"] === localToken;
   }
 
-  function pickModel(requested) {
+  function pickModel(requested, chosen) {
     // Claude Code's small, fast requests (titles, summaries) name a haiku model.
     if (smallModel && /haiku/i.test(requested || "")) return mapModel(smallModel);
+    // The mod sends the model picked in its menu as x-openapi-model.
+    if (chosen) return mapModel(chosen, model);
     return mapModel(requested, model);
   }
 
   async function handleMessages(req, res, body) {
     const started = Date.now();
     const tools = Array.isArray(body.tools) ? body.tools : [];
-    const openapiModel = pickModel(body.model);
+    const chosen = req.headers["x-openapi-model"];
+    const openapiModel = pickModel(body.model, typeof chosen === "string" ? chosen : undefined);
     const message = buildMessage(body);
     const chatBody = { model: openapiModel, message, answerFormat: "markdown" };
     if (maxCredit) chatBody.maxCredit = maxCredit;
@@ -277,15 +298,19 @@ export function createBridge({ token, env = "production", model, smallModel, max
         return sendJson(res, 200, { data, has_more: false, first_id: data[0].id, last_id: data.at(-1).id });
       }
       if (req.method === "POST" && path === "/v1/messages/count_tokens") {
-        const body = JSON.parse((await readBody(req)) || "{}");
+        const body = await readJsonBody(req);
         return sendJson(res, 200, { input_tokens: estimateTokens(body) });
       }
       if (req.method === "POST" && path === "/v1/messages") {
-        const body = JSON.parse((await readBody(req)) || "{}");
+        const body = await readJsonBody(req);
         return await handleMessages(req, res, body);
       }
       return sendJson(res, 404, anthropicError(404, `openapi-mod bridge: ${req.method} ${path} is not supported`));
     } catch (err) {
+      if (err instanceof BadRequest) {
+        log(`bad request ${err.message}`);
+        return sendJson(res, 400, anthropicError(400, `openapi-mod bridge: ${err.message}`));
+      }
       log(`internal error ${err.stack || err.message}`);
       if (!res.headersSent) sendJson(res, 500, anthropicError(500, `openapi-mod bridge: ${err.message}`));
       else res.end();

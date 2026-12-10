@@ -9,11 +9,13 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 export function configDir() {
+  if (process.env.OPENAPI_MOD_CONFIG_DIR) return process.env.OPENAPI_MOD_CONFIG_DIR;
   const base = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
   return join(base, "openapi-mod");
 }
 
 export function stateDir() {
+  if (process.env.OPENAPI_MOD_STATE_DIR) return process.env.OPENAPI_MOD_STATE_DIR;
   const base = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state");
   return join(base, "openapi-mod");
 }

@@ -1,0 +1,8 @@
+[package]
+name = "rust-hello"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal project for trying openapi-mod by hand"
+publish = false
+
+[dependencies]
