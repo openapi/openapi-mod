@@ -3,7 +3,7 @@
 // until the real console has one (see docs/browser-login.md).
 //
 // It plays "the user, signed in to the console in their browser": the consent
-// page shows the client and the scopes; Allow creates a REAL Openapi token
+// page shows the client, the account and the scopes; Allow creates a REAL Openapi token
 // through OAuth v2 with the email and API key in this process's environment
 // (OPENAPI_USERNAME + OPENAPI_SANDBOX_KEY / OPENAPI_KEY), so the bridge can use
 // it. Without them it hands out a fake token, enough to try the flow.
@@ -14,11 +14,11 @@
 
 import { createServer } from "node:http";
 import { createHash, randomBytes } from "node:crypto";
+import { esc, maskEmail, page } from "../src/pages.mjs";
 
 const port = Number(process.argv[process.argv.indexOf("--port") + 1]) || 8765;
 const codes = new Map(); // code -> { challenge, redirectUri, scopes, ttl, name, clientId, at }
 
-const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const b64url = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
 function isLoopback(uri) {
@@ -30,26 +30,43 @@ function isLoopback(uri) {
   }
 }
 
+function account(sandbox) {
+  const email = process.env.OPENAPI_USERNAME || process.env.OPENAPI_EMAIL;
+  const key = sandbox ? process.env.OPENAPI_SANDBOX_KEY : process.env.OPENAPI_KEY;
+  return { email, key, isReal: Boolean(email && key), keyName: sandbox ? "OPENAPI_SANDBOX_KEY" : "OPENAPI_KEY" };
+}
+
 function consentPage(q) {
   const scopes = (q.get("scope") || "").split(" ").filter(Boolean);
   const sandbox = scopes.some((s) => s.includes("test."));
+  const who = account(sandbox);
   const hidden = [...q.entries()].map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`).join("");
-  return `<!doctype html><html><head><meta charset="utf-8"><title>Openapi® · Authorize ${esc(q.get("client_id"))}</title>
-<style>body{font-family:system-ui,sans-serif;background:#0f0a1e;color:#fff;display:grid;place-items:center;min-height:100vh;margin:0}
-.card{background:#1c1433;border-radius:16px;padding:36px 44px;max-width:520px;box-shadow:0 10px 40px #0008}
-.badge{display:inline-block;background:#6D28D9;font:700 20px ui-monospace,monospace;padding:6px 12px;border-radius:8px}
-.mock{float:right;font-size:12px;background:#f59e0b;color:#000;padding:3px 8px;border-radius:6px}
-h1{font-size:21px;margin:18px 0 6px}p,li{color:#c4b5fd;line-height:1.5}code{color:#fff}
-.row{display:flex;gap:12px;margin-top:24px}button{flex:1;padding:12px;border-radius:10px;border:0;font-size:15px;cursor:pointer}
-.allow{background:#7C3AED;color:#fff}.deny{background:#2e2550;color:#ddd}</style></head><body><div class="card">
-<span class="badge">(&gt;_)</span><span class="mock">LOCAL MOCK of console.openapi.com</span>
-<h1><b>Claude Code</b> (${esc(q.get("client_id"))}) wants to use your Openapi® account</h1>
-<p>It will get a token named <code>${esc(q.get("token_name") || "claude-code")}</code>, valid for ${Math.round(Number(q.get("ttl") || 2592000) / 86400)} days${sandbox ? ", in the <b>sandbox</b>" : ""}, that can only:</p>
-<ul>${scopes.map((s) => `<li><code>${esc(s)}</code></li>`).join("")}</ul>
-<p>Every request is billed to your wallet. You can revoke the token at any time.</p>
-<form method="post" action="/oauth/decide">${hidden}<div class="row">
-<button class="deny" name="decision" value="deny">Deny</button>
-<button class="allow" name="decision" value="allow" autofocus>Allow</button></div></form></div></body></html>`;
+  const days = Math.round(Number(q.get("ttl") || 2592000) / 86400);
+  const notice = who.isReal
+    ? `<b>Local test page.</b> console.openapi.com does not have this page yet, so <code>make test-ux</code> runs this stand-in on your machine. ` +
+      `On the real console you would already be signed in; here, “you” are the account in the shell that started <code>make test-ux</code> ` +
+      `(<b>${esc(maskEmail(who.email))}</b>, with <code>OPENAPI_USERNAME</code> and <code>${who.keyName}</code>). ` +
+      `<b>Allow</b> creates a real ${sandbox ? "sandbox " : ""}token on that account.`
+    : `<b>Local test page.</b> console.openapi.com does not have this page yet. No Openapi credentials were found in the shell, so <b>Allow</b> hands out a <b>fake</b> token: the sign-in works, the chat will not.`;
+  return page({
+    title: "Authorize Claude Code",
+    notice,
+    card: `<form method="post" action="/oauth/decide">${hidden}
+<div class="card-header"><span class="badge-term">(&gt;_)</span><h1>Claude Code wants to use your Openapi® account</h1></div>
+<div class="card-body">
+<dl>
+<dt>Application</dt><dd>Claude Code · openapi-mod <span class="muted">(${esc(q.get("client_id"))})</span></dd>
+<dt>Account</dt><dd>${esc(who.isReal ? maskEmail(who.email) : "test account (fake)")}</dd>
+<dt>Environment</dt><dd>${sandbox ? "Sandbox: free, sample answers" : "Production"}</dd>
+<dt>Token</dt><dd>${esc(q.get("token_name") || "claude-code")} · ${days} days</dd>
+</dl>
+<p>The token can <b>only</b>:</p>
+<ul class="scopes">${scopes.map((s) => `<li><code>${esc(s)}</code></li>`).join("")}</ul>
+<p class="muted">Calls use your AI Chat subscription first, then your wallet credit. You can revoke the token at any time from the console.</p>
+</div>
+<div class="card-footer"><button class="btn btn-default" name="decision" value="deny">Deny</button>
+<button class="btn btn-primary" name="decision" value="allow" autofocus>Allow</button></div></form>`,
+  });
 }
 
 async function readForm(req) {
@@ -60,17 +77,28 @@ async function readForm(req) {
 
 async function createRealToken(entry) {
   const sandbox = entry.scopes.some((s) => s.includes("test."));
-  const email = process.env.OPENAPI_USERNAME || process.env.OPENAPI_EMAIL;
-  const key = sandbox ? process.env.OPENAPI_SANDBOX_KEY : process.env.OPENAPI_KEY;
-  if (!email || !key) return { token: `mock-${b64url(randomBytes(12))}`, expireAt: Math.floor(Date.now() / 1000) + entry.ttl, fake: true };
-  const res = await fetch(`https://${sandbox ? "test." : ""}oauth.openapi.com/tokens`, {
+  const who = account(sandbox);
+  if (!who.isReal) return { token: `mock-${b64url(randomBytes(12))}`, expireAt: Math.floor(Date.now() / 1000) + entry.ttl, fake: true, account: "test account (fake)", subscriptions: [] };
+  const base = `https://${sandbox ? "test." : ""}oauth.openapi.com`;
+  const auth = "Basic " + Buffer.from(`${who.email}:${who.key}`).toString("base64");
+  const res = await fetch(`${base}/tokens`, {
     method: "POST",
-    headers: { authorization: "Basic " + Buffer.from(`${email}:${key}`).toString("base64"), "content-type": "application/json" },
+    headers: { authorization: auth, "content-type": "application/json" },
     body: JSON.stringify({ name: entry.name, scopes: entry.scopes, ttl: entry.ttl }),
   });
   const json = await res.json();
   if (!res.ok || !json.success) throw new Error(json.message || `OAuth v2 HTTP ${res.status}`);
-  return { token: json.data.token, expireAt: json.data.expireAt };
+  // What the real console could return too: the account's included calls for these scopes.
+  let subscriptions = [];
+  try {
+    const sub = await (await fetch(`${base}/subscriptions`, { headers: { authorization: auth } })).json();
+    subscriptions = (sub.data || [])
+      .filter((x) => x.active !== false && entry.scopes.includes(x.scope))
+      .map((x) => ({ scope: x.scope, availableRequests: Number(x.availableRequests), totalRequests: Number(x.totalRequests ?? x.availableRequests), expiresAt: x.expiresAt }));
+  } catch {
+    // no subscription info: the chat is paid from the wallet
+  }
+  return { token: json.data.token, expireAt: json.data.expireAt, account: maskEmail(who.email), subscriptions };
 }
 
 const server = createServer(async (req, res) => {
@@ -119,7 +147,16 @@ const server = createServer(async (req, res) => {
       const t = await createRealToken(entry);
       console.log(`issued ${t.fake ? "FAKE" : "real"} token for ${entry.scopes.join(", ")}`);
       res.writeHead(200, { "content-type": "application/json" }).end(
-        JSON.stringify({ access_token: t.token, token_type: "Bearer", expires_in: entry.ttl, scope: entry.scopes.join(" "), expireAt: t.expireAt }),
+        JSON.stringify({
+          access_token: t.token,
+          token_type: "Bearer",
+          expires_in: entry.ttl,
+          scope: entry.scopes.join(" "),
+          expireAt: t.expireAt,
+          token_name: entry.name,
+          account: t.account,
+          subscriptions: t.subscriptions,
+        }),
       );
       return;
     }

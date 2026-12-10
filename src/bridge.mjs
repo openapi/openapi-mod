@@ -101,7 +101,7 @@ function sendJson(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 
-export function createBridge({ token, env = "production", model, smallModel, maxCredit, localToken, debug = false, log = () => {} }) {
+export function createBridge({ token, env = "production", model, smallModel, maxCredit, localToken, freeCalls = null, debug = false, log = () => {} }) {
   const chat = new ChatClient({ token, env });
   const usage = {
     env,
@@ -117,6 +117,12 @@ export function createBridge({ token, env = "production", model, smallModel, max
     toolParseFailures: 0,
     lastError: null,
     startedAt: new Date().toISOString(),
+    // Included calls (AI Chat subscription), counted down locally from the
+    // number known at sign-in: a call that costs nothing is an included one.
+    freeCalls: freeCalls ? { available: freeCalls.available, total: freeCalls.total, used: 0 } : null,
+    paidRequests: 0,
+    largestInput: 0,
+    history: [], // last 50: { at, model, inputTokens, cachedInputTokens, outputTokens, cost, included }
   };
   const debugDir = join(stateDir(), "debug");
   if (debug) mkdirSync(debugDir, { recursive: true });
@@ -235,6 +241,17 @@ export function createBridge({ token, env = "production", model, smallModel, max
     usage.outputTokens += u.outputTokens || 0;
     usage.lastCost = done.cost?.total || 0;
     usage.cost = Math.round((usage.cost + usage.lastCost) * 1e6) / 1e6;
+    const included = (done.cost?.total ?? 0) === 0 && done.cost != null;
+    if (included && usage.freeCalls) {
+      usage.freeCalls.used++;
+      usage.freeCalls.available = Math.max(0, usage.freeCalls.available - 1);
+    } else if (!included) usage.paidRequests++;
+    usage.largestInput = Math.max(usage.largestInput, u.inputTokens || 0);
+    usage.history.push({
+      at: new Date().toISOString(), model: openapiModel, inputTokens: u.inputTokens || 0,
+      cachedInputTokens: cached, outputTokens: u.outputTokens || 0, cost: done.cost?.total ?? 0, included,
+    });
+    if (usage.history.length > 50) usage.history.shift();
     usage.toolCalls += parsed.calls.length;
     usage.toolParseFailures += parsed.failures;
     usage.lastError = null;

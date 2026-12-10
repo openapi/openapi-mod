@@ -32,16 +32,18 @@ const mode = atom(
 )
 const login = atom(
   { plugin: 'openapi-mod', key: 'login' } as const,
-  { step: 'starting', env: 'production', url: null, opened: false, expireAt: null, error: null } as LoginState,
-  { shape: 'login-2' },
+  { step: 'starting', env: 'production', url: null, opened: false, expireAt: null, error: null, account: null, isLocalConsole: false, freeCalls: null } as LoginState,
+  { shape: 'login-3' },
 )
-const usage = atom({ plugin: 'openapi-mod', key: 'usage' } as const, null as Usage | null, { shape: 'usage-1' })
+const usage = atom({ plugin: 'openapi-mod', key: 'usage' } as const, null as Usage | null, { shape: 'usage-2' })
 
 // Module variables: they start over on a reload, and so does the bridge.
 type ChildToken = Awaited<ReturnType<EngineInterface['process']['open']>>['token']
 let bridge: { url: string; token: string; child: ChildToken; env: OpenapiEnv } | undefined
 let chosenModel = 'claude-sonnet-5-5'
 let timer: Timer | undefined
+// The sandbox is for developing the mod only: hidden unless OPENAPI_MOD_SANDBOX=1.
+let sandboxEnabled = false
 
 // ------------------------------------------------------------------ helpers
 
@@ -113,7 +115,7 @@ async function childEnv($: EngineInterface): Promise<Record<string, string>> {
  */
 async function openLogin($: EngineInterface, env: OpenapiEnv) {
   await cancelLogin($)
-  await setLogin($, { step: 'starting', env, url: null, opened: false, expireAt: null, error: null })
+  await setLogin($, { step: 'starting', env, url: null, opened: false, expireAt: null, error: null, account: null, isLocalConsole: false, freeCalls: null })
   await $.ui.open({ id: LOGIN_PANE, title: `Openapi® · sign in (${envLabel(env)})`, focus: true, closeOnEscape: true })
   const argv = ['node', `${$.plugin.root}/cli/openapi-claude.mjs`, 'login', '--json']
   if (env === 'sandbox') argv.push('--sandbox')
@@ -154,7 +156,10 @@ async function watchLogin($: EngineInterface, token: LoginChild) {
       while ((nl = buffer.indexOf('\n')) !== -1) {
         const line = buffer.slice(0, nl)
         buffer = buffer.slice(nl + 1)
-        let ev: { event?: string; url?: string; opened?: boolean; expireAt?: number | string; message?: string }
+        let ev: {
+          event?: string; url?: string; opened?: boolean; expireAt?: number | string; message?: string
+          account?: string | null; isLocalConsole?: boolean; freeCalls?: { available: number; total: number } | null
+        }
         try {
           ev = JSON.parse(line)
         } catch {
@@ -162,8 +167,11 @@ async function watchLogin($: EngineInterface, token: LoginChild) {
         }
         if (ev.event === 'url') await setLogin($, { step: 'waiting', url: ev.url ?? null, opened: Boolean(ev.opened) })
         else if (ev.event === 'done') {
-          await setLogin($, { step: 'done', expireAt: ev.expireAt ?? null })
-          $.ui.toast('Signed in to Openapi®.')
+          await setLogin($, {
+            step: 'done', expireAt: ev.expireAt ?? null, account: ev.account ?? null,
+            isLocalConsole: Boolean(ev.isLocalConsole), freeCalls: ev.freeCalls ?? null,
+          })
+          $.ui.toast(`Signed in to Openapi®${ev.account ? ` as ${ev.account}` : ''}.`)
         } else if (ev.event === 'error') await setLogin($, { step: 'error', error: ev.message ?? 'sign-in failed' })
       }
     }
@@ -249,7 +257,8 @@ async function refreshUsage($: EngineInterface) {
     const u = JSON.parse(res.text) as Usage
     await update($, usage, () => u)
     const warn = u.lastError ? ' · ⚠ last request failed' : ''
-    $.ui.status(`Openapi · ${bridge.env === 'sandbox' ? 'sandbox' : chosenModel} · ${euro(u.cost)} est.${warn}`)
+    const free = u.freeCalls ? ` · ${u.freeCalls.available} included calls left` : ''
+    $.ui.status(`Openapi · ${bridge.env === 'sandbox' ? 'sandbox' : chosenModel}${free} · ${euro(u.cost)} charged${warn}`)
   } catch {
     $.ui.status('Openapi · bridge not answering')
   }
@@ -325,9 +334,21 @@ async function showCost($: EngineInterface) {
   }
   const lines = [
     `Openapi® · ${envLabel(u.env as OpenapiEnv)} · ${chosenModel}`,
-    `estimated spend ${euro(u.cost)} · ${u.requests} requests${u.failedRequests ? ` (${u.failedRequests} failed)` : ''}`,
+    u.freeCalls
+      ? `included calls: ${u.freeCalls.used} used here, ${u.freeCalls.available} left of ${u.freeCalls.total}; then the wallet pays`
+      : 'included calls: none on this account, every call is paid from the wallet',
+    `charged by Openapi ${euro(u.cost)} · ${u.requests} requests (${u.paidRequests} paid)${u.failedRequests ? ` · ${u.failedRequests} failed` : ''}`,
     `tokens ${tokens(u.inputTokens)} in (${tokens(u.cachedInputTokens)} cached) · ${tokens(u.outputTokens)} out`,
     `tool calls ${u.toolCalls}${u.toolParseFailures ? ` · ${u.toolParseFailures} unreadable` : ''}`,
+    '',
+    'last requests (what each one sent and cost):',
+    ...u.history.slice(-8).map(
+      h => `  ${h.at.slice(11, 19)}  ${h.model.padEnd(18)} ${tokens(h.inputTokens).padStart(6)} in ${tokens(h.outputTokens).padStart(6)} out  ${h.included ? 'included' : euro(h.cost)}`,
+    ),
+    '',
+    'Each request carries the whole conversation plus Claude Code\'s instructions and tool list',
+    `(largest so far ${tokens(u.largestInput)} tokens): /chat has no memory of earlier requests here.`,
+    'The amounts are the ones Openapi returns for each request, as in the console statistics.',
   ]
   if (u.lastError) lines.push(`last error: ${u.lastError}`)
   $.ui.log(lines.join('\n'))
@@ -336,12 +357,9 @@ async function showCost($: EngineInterface) {
 async function accountMenu($: EngineInterface) {
   const m = await read($, mode)
   const other: OpenapiEnv = m.env === 'sandbox' ? 'production' : 'sandbox'
-  const choice = await ask($, `Openapi account (${envLabel(m.env)}): what do you want to do?`, [
-    `Switch to ${envLabel(other)}`,
-    'Sign in again',
-    'Sign out (forget the token)',
-    'Cancel',
-  ])
+  const options = ['Sign in again', 'Sign out (forget the token)', 'Cancel']
+  if (sandboxEnabled) options.unshift(`Switch to ${envLabel(other)}`)
+  const choice = await ask($, sandboxEnabled ? `Openapi account (${envLabel(m.env)}): what do you want to do?` : 'Openapi account: what do you want to do?', options)
   if (!choice || choice === 'Cancel') return
   if (choice.startsWith('Switch to')) {
     const wasActive = m.isActive
@@ -361,11 +379,9 @@ async function openMenu($: EngineInterface) {
   const m = await read($, mode)
   if (m.busy) return
   if (!(await hasToken($, m.env))) {
-    const choice = await ask($, 'Use Openapi® as the provider for Claude Code: sign in with your account first.', [
-      'Sign in to Openapi',
-      'Sign in to the sandbox (free, sample answers)',
-      'Cancel',
-    ])
+    const options = ['Sign in to Openapi', 'Cancel']
+    if (sandboxEnabled) options.splice(1, 0, 'Sign in to the sandbox (dev)')
+    const choice = await ask($, 'Use Openapi® as the provider for Claude Code: sign in with your account first.', options)
     if (choice === 'Sign in to Openapi') await openLogin($, 'production')
     else if (choice?.startsWith('Sign in to the sandbox')) {
       await setMode($, { env: 'sandbox' })
@@ -376,7 +392,7 @@ async function openMenu($: EngineInterface) {
   const options = m.isActive
     ? ['Back to Anthropic', `Change model (${m.model})`, 'Session cost', 'Account and environment']
     : ['Use Openapi as provider', `Change model (${m.model})`, 'Account and environment', 'Cancel']
-  const status = m.isActive ? `on (${envLabel(m.env)})` : `off: you are on Anthropic`
+  const status = m.isActive ? (m.env === 'sandbox' ? 'on (sandbox)' : 'on') : 'off: you are on Anthropic'
   const choice = await ask($, `Openapi® is ${status}. What do you want to do?`, options)
   if (!choice || choice === 'Cancel') return
   if (choice === 'Use Openapi as provider') await activate($)
@@ -396,7 +412,8 @@ export const register: Register = on => {
     })
     // A reload loses the bridge: start again from Anthropic.
     const m = await read($, mode)
-    const startEnv: OpenapiEnv = (await $.env.get('OPENAPI_MOD_ENV')) === 'sandbox' ? 'sandbox' : m.env
+    sandboxEnabled = (await $.env.get('OPENAPI_MOD_SANDBOX')) === '1'
+    const startEnv: OpenapiEnv = sandboxEnabled && ((await $.env.get('OPENAPI_MOD_ENV')) === 'sandbox' || m.env === 'sandbox') ? 'sandbox' : 'production'
     chosenModel = m.model
     await setMode($, { env: startEnv, isActive: false, busy: null })
     if (!(await hasToken($, startEnv))) {
@@ -519,7 +536,17 @@ export const register: Register = on => {
       <Box flexDirection="column">
         {head}
         <Text color="green" bold>
-          ✓ Signed in. Token valid until {formatDate(s.expireAt)}.
+          ✓ Signed in{s.account ? ` as ${s.account}` : ''}. Token valid until {formatDate(s.expireAt)}.
+        </Text>
+        <Text dimColor>
+          {s.isLocalConsole
+            ? 'You approved on the local test console (make test-ux), which signed in with the Openapi account of your shell.'
+            : 'You approved on console.openapi.com; the token came back to Claude Code by itself.'}
+        </Text>
+        <Text>
+          {s.freeCalls
+            ? `Included AI Chat calls left: ${s.freeCalls.available} of ${s.freeCalls.total}. After that, calls are paid from your wallet.`
+            : 'No included AI Chat calls on this account: every call is paid from your wallet.'}
         </Text>
         <Button
           key="openapi-activate"
@@ -549,7 +576,7 @@ export const register: Register = on => {
       return { text: 'Claude Code is back on Anthropic.' }
     }
     if (sub === 'login') {
-      await openLogin($, e.args.includes('sandbox') ? 'sandbox' : m.env)
+      await openLogin($, sandboxEnabled && e.args.includes('sandbox') ? 'sandbox' : m.env)
       return { text: 'Openapi sign-in: approve access in your browser.' }
     }
     if (sub === 'status') {

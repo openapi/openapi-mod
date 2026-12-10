@@ -21,6 +21,12 @@ export type LoginState = {
   opened: boolean
   expireAt: number | string | null
   error: string | null
+  /** Who signed in, as the console reports it (masked email). */
+  account: string | null
+  /** Whether the consent page was the local test console. */
+  isLocalConsole: boolean
+  /** Included AI Chat calls left at sign-in, or null when there are none. */
+  freeCalls: { available: number; total: number } | null
 }
 
 /** What the bridge reports at /openapi/usage. */
@@ -37,6 +43,11 @@ export type Usage = {
   toolCalls: number
   toolParseFailures: number
   lastError: string | null
+  /** Included calls, counted down from sign-in; null when the account has none. */
+  freeCalls: { available: number; total: number; used: number } | null
+  paidRequests: number
+  largestInput: number
+  history: { at: string; model: string; inputTokens: number; cachedInputTokens: number; outputTokens: number; cost: number; included: boolean }[]
 }
 
 declare module 'claude-code' {

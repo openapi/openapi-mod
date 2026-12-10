@@ -53,6 +53,10 @@ export class OAuthClient {
     return (data || []).map((s) => (typeof s === "string" ? s : s.scope)).filter(Boolean);
   }
 
+  async subscriptions() {
+    return (await this.#call("GET", "/subscriptions")) || [];
+  }
+
   createToken({ name, scopes, ttl, walletAmount }) {
     const body = { name, scopes, ttl };
     if (walletAmount) body.limits = { walletAmount };

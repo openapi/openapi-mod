@@ -26,6 +26,7 @@ function startLogin(configDir) {
   const child = spawn("node", [join(ROOT, "cli/openapi-claude.mjs"), "login", "--sandbox", "--json", "--no-browser"], {
     env: {
       ...CLEAN,
+      OPENAPI_MOD_SANDBOX: "1",
       OPENAPI_MOD_CONFIG_DIR: configDir,
       OPENAPI_MOD_AUTHORIZE_URL: `http://127.0.0.1:${PORT}/oauth/authorize`,
       OPENAPI_MOD_TOKEN_URL: `http://127.0.0.1:${PORT}/oauth/token`,
@@ -57,6 +58,7 @@ async function browser(url, decision) {
   assert.equal(page.status, 200);
   const html = await page.text();
   assert.match(html, /wants to use your Openapi/);
+  assert.match(html, /Local test page/);
   const form = new URLSearchParams();
   for (const [, k, v] of html.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)) form.set(k, v.replace(/&#(\d+);/g, (_, c) => String.fromCharCode(c)));
   form.set("decision", decision);
@@ -76,7 +78,8 @@ test("Allow: the token arrives by itself and is saved privately", async () => {
   assert.equal(consent.searchParams.get("scope"), "POST:test.ai.openapi.com/chat DELETE:test.ai.openapi.com/chat");
 
   const page = await browser(url, "allow");
-  assert.match(page, /Signed in to Openapi/);
+  assert.match(page, /signed in to Openapi/);
+  assert.match(page, /test account \(fake\)/);
   const done = await run.next("done");
   assert.equal(done.env, "sandbox");
   assert.equal(await run.exit, 0);
@@ -84,7 +87,8 @@ test("Allow: the token arrives by itself and is saved privately", async () => {
   const file = join(dir, "credentials.json");
   const saved = JSON.parse(readFileSync(file, "utf8"));
   assert.match(saved.sandbox.token, /^mock-/);
-  assert.equal(saved.sandbox.via, "browser");
+  assert.equal(saved.sandbox.via, "browser (local test console)");
+  assert.equal(saved.sandbox.account, "test account (fake)");
   assert.equal(statSync(file).mode & 0o777, 0o600);
 });
 

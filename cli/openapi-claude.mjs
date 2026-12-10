@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // openapi-claude: run Claude Code on the Openapi AI Chat API.
 //
-//   openapi-claude login [--sandbox] [--budget EUR] [--ttl DAYS]
-//   openapi-claude status [--sandbox]
-//   openapi-claude logout [--sandbox]
+//   openapi-claude login [--ttl DAYS] | login --with-key [--budget EUR]
+//   openapi-claude status
+//   openapi-claude logout
 //   openapi-claude models
 //   openapi-claude bridge [--port N] [--sandbox]          bridge only
-//   openapi-claude [--sandbox] [--model ID] [--max-credit EUR] [-- claude args]
+//   openapi-claude [--model ID] [--max-credit EUR] [-- claude args]
+//   (--sandbox, for developing the mod, needs OPENAPI_MOD_SANDBOX=1)
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -15,7 +16,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { createBridge, fileLogger } from "../src/bridge.mjs";
-import { browserLogin, endpoints } from "../src/browser-login.mjs";
+import { browserLogin, endpoints, isLocalConsole } from "../src/browser-login.mjs";
 import { OAuthClient, OpenapiError } from "../src/openapi.mjs";
 import { chatScopes, credentialsPath, hosts, mask, removeCredentials, resolveToken, saveCredentials, storedCredentials } from "../src/config.mjs";
 import { DEFAULT_MODEL, OPENAPI_MODELS } from "../src/translate.mjs";
@@ -45,7 +46,14 @@ function parseArgs(argv) {
   return opts;
 }
 
-const envName = (opts) => (opts.sandbox || process.env.OPENAPI_MOD_ENV === "sandbox" ? "sandbox" : "production");
+// The sandbox answers with sample text: it is only for developing the mod, and
+// stays off unless OPENAPI_MOD_SANDBOX=1. Everything else talks to production.
+const sandboxEnabled = () => process.env.OPENAPI_MOD_SANDBOX === "1";
+const envName = (opts) => {
+  const wants = opts.sandbox || process.env.OPENAPI_MOD_ENV === "sandbox";
+  if (wants && !sandboxEnabled()) throw new Error("The sandbox is for developing the mod: set OPENAPI_MOD_SANDBOX=1 to use it.");
+  return wants ? "sandbox" : "production";
+};
 
 function ask(question, { secret = false, fallback = "" } = {}) {
   return new Promise((done) => {
@@ -63,6 +71,16 @@ function ask(question, { secret = false, fallback = "" } = {}) {
       done(answer.trim() || fallback);
     });
   });
+}
+
+/** The included (subscription) calls for POST /chat, summed. */
+function freeCalls(subscriptions) {
+  const chat = (subscriptions || []).filter((x) => /^POST:(test\.)?ai\.openapi\.com\/chat$/.test(x.scope));
+  if (!chat.length) return null;
+  return {
+    available: chat.reduce((n, x) => n + (Number(x.availableRequests) || 0), 0),
+    total: chat.reduce((n, x) => n + (Number(x.totalRequests) || 0), 0),
+  };
 }
 
 function money(n) {
@@ -100,16 +118,24 @@ async function login(opts) {
         }
       },
     });
+    const free = freeCalls(result.subscriptions);
     saveCredentials(env, {
       token: result.token,
       scopes: result.scopes,
       expireAt: result.expireAt,
-      via: "browser",
+      account: result.account,
+      name: result.tokenName,
+      subscriptions: result.subscriptions,
+      via: isLocalConsole(env) ? "browser (local test console)" : "browser",
       createdAt: new Date().toISOString(),
     });
-    emit({ event: "done", env, expireAt: result.expireAt, token: mask(result.token) });
+    emit({
+      event: "done", env, expireAt: result.expireAt, token: mask(result.token), account: result.account,
+      tokenName: result.tokenName, isLocalConsole: isLocalConsole(env), freeCalls: free,
+    });
     if (!opts.json) {
-      console.log(`\n${green("Signed in.")} Token ${mask(result.token)} valid until ${bold(fmtDate(result.expireAt))}.`);
+      console.log(`\n${green("Signed in")}${result.account ? ` as ${bold(result.account)}` : ""}. Token ${mask(result.token)} valid until ${bold(fmtDate(result.expireAt))}.`);
+      if (free) console.log(`Included AI Chat calls left: ${bold(free.available)}${free.total ? ` of ${free.total}` : ""}. After that, calls are paid from the wallet.`);
       console.log(`\nStart Claude Code on Openapi with:  ${cyan(`openapi-claude${env === "sandbox" ? " --sandbox" : ""}`)}\n`);
     }
   } catch (err) {
@@ -183,9 +209,23 @@ async function loginWithKey(opts) {
   }
   console.log(green("✓"), dim(mask(created.token)));
 
+  let subscriptions = null;
+  try {
+    const list = await oauth.subscriptions();
+    subscriptions = list
+      .filter((x) => x.active !== false && wanted.includes(x.scope))
+      .map((x) => ({ scope: x.scope, availableRequests: Number(x.availableRequests), totalRequests: Number(x.totalRequests ?? x.availableRequests), expiresAt: x.expiresAt }));
+  } catch {
+    // no subscription info
+  }
+  const free = freeCalls(subscriptions);
+  if (free) console.log(dim(`Included AI Chat calls left: ${free.available}`));
+
   saveCredentials(env, {
     token: created.token,
     email,
+    account: email,
+    subscriptions,
     name: created.name,
     scopes: created.scopes,
     expireAt: created.expireAt,
@@ -207,7 +247,7 @@ function fmtDate(v) {
 // ------------------------------------------------------------- status etc.
 
 async function status(opts) {
-  for (const env of opts.sandbox ? ["sandbox"] : ["production", "sandbox"]) {
+  for (const env of opts.sandbox ? [envName(opts)] : sandboxEnabled() ? ["production", "sandbox"] : ["production"]) {
     const t = resolveToken(env);
     const label = env === "sandbox" ? yellow("sandbox   ") : green("production");
     if (!t) {
@@ -264,8 +304,9 @@ function startBridge(opts, { port = 0, localToken }) {
   const maxCredit = opts.maxCredit ? Number(opts.maxCredit) : Number(process.env.OPENAPI_MAX_CREDIT || 2);
   const model = opts.model || process.env.OPENAPI_MODEL || DEFAULT_MODEL;
   const smallModel = opts.smallModel || process.env.OPENAPI_SMALL_MODEL || "claude-haiku-5-5";
+  const free = freeCalls(t.entry?.subscriptions);
   const { server } = createBridge({
-    token: t.token, env, model, smallModel, maxCredit, localToken,
+    token: t.token, env, model, smallModel, maxCredit, localToken, freeCalls: free,
     debug: opts.debug || process.env.OPENAPI_MOD_DEBUG === "1", log,
   });
   return new Promise((done, fail) => {
@@ -327,19 +368,20 @@ async function run(opts) {
 function help() {
   console.log(`${bold("openapi-claude")} — Claude Code on the Openapi® AI Chat API
 
-  openapi-claude login [--sandbox] [--ttl DAYS]                  sign in in the browser (console.openapi.com)
+  openapi-claude login [--ttl DAYS]                              sign in in the browser (console.openapi.com)
   openapi-claude login --with-key [--budget EUR]                 sign in with email + API key (CI, servers)
   openapi-claude status                                          show saved tokens
-  openapi-claude logout [--sandbox]                              forget (and revoke) the token
+  openapi-claude logout                                         forget (and revoke) the token
   openapi-claude models                                          list models
-  openapi-claude [--sandbox] [--model ID] [--max-credit EUR] [-- claude args]
+  openapi-claude [--model ID] [--max-credit EUR] [-- claude args]
                                                                  start Claude Code on Openapi
-  openapi-claude bridge [--port N] [--sandbox]                   run only the local bridge
+  openapi-claude bridge [--port N]                               run only the local bridge
 
   --budget EUR      total spending limit of the token (OAuth limits.walletAmount)
   --max-credit EUR  spending limit of each request (default 2, env OPENAPI_MAX_CREDIT)
   --model ID        main model (default ${DEFAULT_MODEL}, env OPENAPI_MODEL)
-  --debug           save each request and answer under ~/.local/state/openapi-mod/debug`);
+  --debug           save each request and answer under ~/.local/state/openapi-mod/debug${sandboxEnabled() ? `
+  --sandbox         (dev) use test.ai.openapi.com, which answers with sample text` : ""}`);
 }
 
 const opts = parseArgs(process.argv.slice(2));

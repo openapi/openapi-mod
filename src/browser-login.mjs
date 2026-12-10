@@ -15,6 +15,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { hostname, platform } from "node:os";
 import { chatScopes, hosts } from "./config.mjs";
+import { resultPage } from "./pages.mjs";
 
 export const CLIENT_ID = "openapi-mod";
 
@@ -52,13 +53,20 @@ export function openBrowser(url) {
   });
 }
 
-const PAGE = (title, body, ok) => `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title>
-<style>body{font-family:system-ui,sans-serif;background:#0f0a1e;color:#fff;display:grid;place-items:center;height:100vh;margin:0}
-.card{background:#1c1433;border-radius:16px;padding:40px 48px;max-width:460px;text-align:center;box-shadow:0 10px 40px #0008}
-.badge{display:inline-block;background:#6D28D9;color:#fff;font:700 20px ui-monospace,monospace;padding:6px 12px;border-radius:8px}
-h1{font-size:22px;margin:20px 0 8px}p{color:#c4b5fd;line-height:1.5}.st{font-size:40px}</style></head>
-<body><div class="card"><span class="badge">(&gt;_)</span><div class="st">${ok ? "✅" : "⚠️"}</div><h1>${title}</h1><p>${body}</p></div>
-${ok ? "<script>setTimeout(()=>window.close(),1500)</script>" : ""}</body></html>`;
+/** True when the consent page is the local stand-in, not console.openapi.com. */
+export function isLocalConsole(env) {
+  try {
+    return ["127.0.0.1", "localhost", "[::1]"].includes(new URL(endpoints(env).authorize).hostname);
+  } catch {
+    return false;
+  }
+}
+
+const fmtExpiry = (v) => {
+  if (v == null) return "";
+  const d = typeof v === "number" ? new Date(v < 1e12 ? v * 1000 : v) : new Date(v);
+  return isNaN(d) ? String(v) : d.toISOString().slice(0, 10);
+};
 
 /**
  * Run the whole browser sign-in. `onUrl(url, opened)` is called once the
@@ -79,9 +87,9 @@ export async function browserLogin({ env = "production", ttlDays = 30, onUrl = (
       res.writeHead(404).end();
       return;
     }
-    const finish = (status, title, body, ok) => {
+    const finish = (status, title, body, ok, details) => {
       res.writeHead(status, { "content-type": "text/html; charset=utf-8" });
-      res.end(PAGE(title, body, ok));
+      res.end(resultPage({ ok, title, lines: [body], details }));
     };
     if (url.searchParams.get("state") !== state) {
       finish(400, "Sign-in link expired", "Start the sign-in again from Claude Code.", false);
@@ -112,8 +120,28 @@ export async function browserLogin({ env = "production", ttlDays = 30, onUrl = (
       if (!res2.ok || !token) throw new Error(json.error_description || json.message || `token exchange failed (HTTP ${res2.status})`);
       const expireAt = data.expireAt ?? (data.expires_in ? Math.floor(Date.now() / 1000) + Number(data.expires_in) : null);
       const granted = typeof data.scope === "string" ? data.scope.split(" ").filter(Boolean) : data.scopes || scopes;
-      finish(200, "Signed in to Openapi®", "You can close this tab and go back to Claude Code.", true);
-      settle.resolve({ token, expireAt, scopes: granted });
+      const info = {
+        token,
+        expireAt,
+        scopes: granted,
+        account: data.account || null,
+        subscriptions: Array.isArray(data.subscriptions) ? data.subscriptions : null,
+        tokenName: data.token_name || consent.searchParams.get("token_name"),
+      };
+      finish(
+        200,
+        "Claude Code is signed in to Openapi®",
+        "Claude Code received the token by itself. You can close this tab and go back to the terminal.",
+        true,
+        {
+          Account: info.account,
+          Environment: env === "sandbox" ? "Sandbox" : "Production",
+          Token: `${info.tokenName} (${token.slice(0, 4)}…${token.slice(-4)})`,
+          "Can only": granted.join(", "),
+          "Valid until": fmtExpiry(expireAt),
+        },
+      );
+      settle.resolve(info);
     } catch (err) {
       finish(200, "Sign-in failed", String(err.message), false);
       settle.reject(err);
@@ -122,7 +150,7 @@ export async function browserLogin({ env = "production", ttlDays = 30, onUrl = (
 
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const redirectUri = `http://127.0.0.1:${server.address().port}/callback`;
-  const consent = new URL(authorize);
+  var consent = new URL(authorize);
   for (const [k, v] of Object.entries({
     response_type: "code",
     client_id: CLIENT_ID,

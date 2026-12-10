@@ -91,3 +91,19 @@ test("usage endpoint sums the requests", async () => {
   assert.equal(u.toolCalls, 2);
   assert.equal(u.cost, 0.03);
 });
+
+test("included calls count down before euros", async () => {
+  const { createBridge } = await import("../src/bridge.mjs");
+  const b = createBridge({ token: "t", env: "sandbox", localToken: "l2", freeCalls: { available: 3, total: 10 } });
+  await new Promise((r) => b.server.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${b.server.address().port}`;
+  nextAnswer = "ok";
+  // The fake Chat API charges 0.01 per call: a paid one.
+  await fetch(`${url}/v1/messages`, { method: "POST", headers: { "x-api-key": "l2" }, body: JSON.stringify({ messages: [{ role: "user", content: "hi" }] }) });
+  const u = await (await fetch(`${url}/openapi/usage`, { headers: { "x-api-key": "l2" } })).json();
+  assert.deepEqual(u.freeCalls, { available: 3, total: 10, used: 0 });
+  assert.equal(u.paidRequests, 1);
+  assert.equal(u.history.length, 1);
+  assert.equal(u.history[0].included, false);
+  b.server.close();
+});

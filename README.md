@@ -46,7 +46,7 @@ We think [Claude Code](https://claude.com/claude-code) is the best **agent harne
 - 🧠 **Claude Code on Openapi® credit.** Every model request goes through the Openapi® Chat API and is billed to your wallet. You can even pick a GPT or Gemini model as the agent's brain.
 - 🛠️ **Tools work, even without native tool calling.** The bridge describes Claude Code's tools inside the message and turns the model's `<tool_call>` blocks back into real tool calls.
 - 💶 **Spending in sight.** The status line shows what the session has spent, and `/openapi` gives the details.
-- 🧪 **Sandbox or production.** `--sandbox` moves everything to `test.oauth.openapi.com` and `test.ai.openapi.com`.
+- 💶 **Real costs and included calls.** The status line shows what Openapi actually charged (the `cost` of each answer, the same figures as the console statistics) and, if your account has an AI Chat subscription, how many included calls are left before the wallet pays.
 
 ## How it feels
 
@@ -63,12 +63,12 @@ Click it (or type `/openapi`) and a menu opens:
 
 | When | Menu |
 | --- | --- |
-| First time | **Sign in to Openapi** · **Sign in to the sandbox** · Cancel |
+| First time | **Sign in to Openapi** · Cancel |
 | Signed in, Openapi off | **Use Openapi as provider** · Change model · Account and environment · Cancel |
 | Openapi on | **Back to Anthropic** · Change model · Session cost · Account and environment |
 
 - **Sign-in** opens your browser on console.openapi.com's consent page, with the link also shown in a pane in case the browser does not open. Click **Allow**: the token, limited to the AI Chat API, comes back to Claude Code by itself, the tab closes, and nothing of it enters the conversation. See [docs/browser-login.md](docs/browser-login.md).
-- **Use Openapi** switches the provider mid-session: from the next message, Claude Code's model requests go to the Openapi® AI Chat API and are billed to your wallet. The badge turns to `(>_) Openapi`, and the status line shows the estimated cost.
+- **Use Openapi** switches the provider mid-session: from the next message, Claude Code's model requests go to the Openapi® AI Chat API and are billed to your wallet. The badge turns to `(>_) Openapi`, and the status line shows the included calls left and what Openapi charged. **Session cost** lists each request with its tokens and price.
 - **Back to Anthropic** switches back. The conversation stays the same.
 
 The badge floats just above the prompt's right corner, so it takes no room from Claude Code's layout. It needs the fullscreen layout (`/tui fullscreen`, or `CLAUDE_CODE_NO_FLICKER=1`), which takes mouse clicks. In the classic layout the hint line ends with `(>_) /openapi`, and `/openapi` opens the menu.
@@ -116,18 +116,17 @@ openapi-claude                  # Claude Code on Openapi from the start
 ### `openapi-claude` reference
 
 ```text
-openapi-claude login [--sandbox] [--ttl DAYS]                  sign in in the browser
+openapi-claude login [--ttl DAYS]                              sign in in the browser
 openapi-claude login --with-key [--budget EUR]                 sign in with email + API key
 openapi-claude status                                          show saved tokens
-openapi-claude logout [--sandbox]                              forget (and revoke) the token
+openapi-claude logout                                         forget (and revoke) the token
 openapi-claude models                                          list models
-openapi-claude [--sandbox] [--model ID] [--max-credit EUR] [claude args…]
-openapi-claude bridge [--port N] [--sandbox]                   only the bridge, for your own setup
+openapi-claude [--model ID] [--max-credit EUR] [claude args…]
+openapi-claude bridge [--port N]                               only the bridge, for your own setup
 ```
 
 | Setting | Flag | Variable | Default |
 | --- | --- | --- | --- |
-| Environment | `--sandbox` | `OPENAPI_MOD_ENV=sandbox` | production |
 | Main model | `--model` | `OPENAPI_MODEL` | `claude-sonnet-5-5` |
 | Model for small tasks | `--small-model` | `OPENAPI_SMALL_MODEL` | `claude-haiku-5-5` |
 | Spending cap per request | `--max-credit` | `OPENAPI_MAX_CREDIT` | `2` EUR |
@@ -152,8 +151,13 @@ The token comes from `openapi-claude login`, which saves it in `~/.config/openap
 
 ```bash
 make check                        # offline tests + mod validation
-make test-ux                      # try it by hand, as a first-time user
+make test-ux                      # try it by hand, as a first-time user (production)
+make test-ux SANDBOX=1            # also offer the sandbox in the menu
 ```
+
+The mod works on production only. The sandbox (`test.ai.openapi.com`, which always answers with the same sample text) is kept for developing the mod and stays hidden unless `OPENAPI_MOD_SANDBOX=1`: then the menu offers it, and the CLI accepts `--sandbox` or `OPENAPI_MOD_ENV=sandbox`.
+
+**Why a session costs what it costs.** `/chat` keeps no memory of Claude Code's earlier requests, so each request carries the whole conversation, Claude Code's instructions and the tool list: about 38k input tokens from the first message. The cost shown is the one Openapi returns for each answer.
 
 | Path | Contents |
 | --- | --- |
