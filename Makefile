@@ -3,18 +3,34 @@
 #   make test-ux      Claude Code + the mod in fixtures/rust-hello, as on a
 #                     first install: no saved token, no Openapi variables.
 #   make test-ux FRESH=0   same, but keep the token from the last run.
+#   make test-ux CONSOLE=real   use console.openapi.com instead of the local
+#                     mock (once the console has the consent page).
 
 ROOT    := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 FIXTURE := $(ROOT)/fixtures/rust-hello
 UX      := $(ROOT)/.ux
 FRESH   ?= 1
+CONSOLE ?= mock
+MOCK_PORT ?= 8765
+
+# Browser sign-in endpoints: the local mock console until console.openapi.com
+# has its consent page (docs/browser-login.md).
+ifeq ($(CONSOLE),mock)
+CONSOLE_ENV := OPENAPI_MOD_AUTHORIZE_URL=http://127.0.0.1:$(MOCK_PORT)/oauth/authorize \
+               OPENAPI_MOD_TOKEN_URL=http://127.0.0.1:$(MOCK_PORT)/oauth/token
+START_MOCK  := node $(ROOT)/dev/mock-console.mjs --port $(MOCK_PORT) > $(UX)/mock-console.log 2>&1 & MOCK=$$!; \
+               trap 'kill $$MOCK 2>/dev/null' EXIT INT TERM; sleep 0.3;
+else
+CONSOLE_ENV :=
+START_MOCK  :=
+endif
 
 # Variables a first-time user would not have: the mod must ask for everything.
 OPENAPI_VARS := OPENAPI_TOKEN OPENAPI_SANDBOX_TOKEN OPENAPI_KEY OPENAPI_SANDBOX_KEY \
                 OPENAPI_USERNAME OPENAPI_EMAIL OPENAPI_MOD_ENV OPENAPI_MODEL
 UNSET := $(foreach v,$(OPENAPI_VARS),-u $(v))
 
-.PHONY: help test validate check ux-reset test-ux test-ux-classic test-cli clean
+.PHONY: help test validate check ux-reset test-ux test-ux-classic test-cli mock-console clean
 
 help:
 	@echo "make test             offline tests (bridge, translation, CLI)"
@@ -24,6 +40,7 @@ help:
 	@echo "                      (FRESH=0 keeps the token from the last run)"
 	@echo "make test-ux-classic  same, without the fullscreen layout (badge in the status line)"
 	@echo "make test-cli         the openapi-claude launcher, in fixtures/rust-hello"
+	@echo "make mock-console     only the local stand-in for console.openapi.com's consent page"
 	@echo "make clean            remove .ux and the fixture's build output"
 
 test:
@@ -43,9 +60,9 @@ ux-reset:
 
 # Fullscreen layout: the (>_) badge sits beside the prompt and takes clicks.
 test-ux: ux-reset
-	@echo "▶ Claude Code + openapi-mod in fixtures/rust-hello (first install: $(if $(filter 1,$(FRESH)),yes,no))"
-	@echo "  Click (>_) at the bottom right, or type /openapi."
-	@cd $(FIXTURE) && env $(UNSET) \
+	@echo "▶ Claude Code + openapi-mod in fixtures/rust-hello (first install: $(if $(filter 1,$(FRESH)),yes,no), console: $(CONSOLE))"
+	@echo "  Click (>_) above the prompt, on the right, or type /openapi."
+	@$(START_MOCK) cd $(FIXTURE) && env $(UNSET) $(CONSOLE_ENV) \
 		OPENAPI_MOD_CONFIG_DIR=$(UX)/config \
 		OPENAPI_MOD_STATE_DIR=$(UX)/state \
 		CLAUDE_CODE_NO_FLICKER=1 \
@@ -53,7 +70,7 @@ test-ux: ux-reset
 
 # Classic layout: no cell beside the prompt, the badge goes in the status line.
 test-ux-classic: ux-reset
-	@cd $(FIXTURE) && env $(UNSET) \
+	@$(START_MOCK) cd $(FIXTURE) && env $(UNSET) $(CONSOLE_ENV) \
 		OPENAPI_MOD_CONFIG_DIR=$(UX)/config \
 		OPENAPI_MOD_STATE_DIR=$(UX)/state \
 		CLAUDE_CODE_NO_FLICKER=0 \
@@ -66,6 +83,9 @@ test-cli: $(UX)
 		OPENAPI_MOD_CONFIG_DIR=$(UX)/config \
 		OPENAPI_MOD_STATE_DIR=$(UX)/state \
 		node $(ROOT)/cli/openapi-claude.mjs $(if $(SANDBOX),--sandbox)
+
+mock-console:
+	@node $(ROOT)/dev/mock-console.mjs --port $(MOCK_PORT)
 
 clean:
 	rm -rf $(UX) $(FIXTURE)/target

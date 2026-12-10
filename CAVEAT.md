@@ -25,7 +25,13 @@ A coding agent's prompt is full of exactly this: shell commands, file paths, SQL
 
 We chose **not** to work around the firewall from the client, for example by encoding the message. It is a security control of Openapi's own infrastructure, so the Openapi® team should decide on it rather than a client bypassing it.
 
-## 2. 🟠 Tools are emulated in the text
+## 2. 🟠 The console has no consent page yet
+
+openapi-mod signs users in from the browser: Claude Code opens console.openapi.com, the user clicks **Allow**, and the token comes back by itself (OAuth 2.0 with PKCE and a loopback redirect, as `gh` and `gcloud` do). The client side is done and tested, but console.openapi.com has no `/oauth/authorize` page and OAuth v2 has no `/oauth/token` exchange yet. Until it does, `make test-ux` uses `dev/mock-console.mjs`, a local stand-in, and `openapi-claude login --with-key` signs in with email and API key.
+
+**What would fix it:** the two endpoints described in [docs/browser-login.md](docs/browser-login.md).
+
+## 3. 🟠 Tools are emulated in the text
 
 Claude Code is an agent: it asks for tools (read a file, run a command, edit code) as structured `tool_use` blocks, and gets `tool_result` blocks back. The Chat API accepts one `message` string and returns one `answer` string, with no fields for tools.
 
@@ -39,7 +45,7 @@ This works, but it is less reliable than native tool calling. The model may get 
 
 **What would fix it:** pass `tools`, `tool_use` and `tool_result` through `/chat`. Better still, offer an Anthropic-compatible `POST /v1/messages` or an OpenAI-compatible `POST /v1/chat/completions` endpoint. The bridge would then shrink to almost nothing, or disappear.
 
-## 3. 🟠 One stateless request at a time
+## 4. 🟠 One stateless request at a time
 
 Claude Code sends the whole conversation on every request, and edits it freely (compaction, rewind, subagents). Server-side sessions cannot follow those edits, so the bridge opens a **new session for each request**, sends the full context, and deletes the session afterwards. As a result:
 
@@ -47,13 +53,13 @@ Claude Code sends the whole conversation on every request, and edits it freely (
 - Very long contexts hit `454` (the message exceeds the model's `maxInputTokens`). The bridge reports it as *prompt is too long*, and `/compact` helps.
 - There are no `system` field and no message roles: everything travels as tagged text inside one user message.
 
-**What would fix it:** a stateless mode with `system` and a `messages[]` array (point 2 would bring it).
+**What would fix it:** a stateless mode with `system` and a `messages[]` array (point 3 would bring it).
 
-## 4. 🟡 120 seconds per request
+## 5. 🟡 120 seconds per request
 
 A request lasts at most 120 seconds. After that the answer comes back with `truncated: true`, which the bridge reports as `max_tokens`. A tool call cut off half-way cannot be run, so very long single answers may need a retry.
 
-## 5. 🟡 Things the bridge cannot carry
+## 6. 🟡 Things the bridge cannot carry
 
 - **Images and documents** in the conversation are replaced by a placeholder, because the Chat API takes text only.
 - **Extended thinking** is not available, because the Chat API returns only the final answer.
@@ -65,7 +71,8 @@ A request lasts at most 120 seconds. After that the answer comes back with `trun
 ## What we ask the Openapi® AI team
 
 1. **Exempt `/chat` from the firewall's OWASP rules.** This unblocks openapi-mod today, with tools emulated.
-2. **Pass native tool calling through `/chat`** (`tools`, `tool_use`, `tool_result`), or add a `/v1/messages` endpoint compatible with Anthropic.
-3. **Add a stateless mode** with `system` and `messages[]`.
+2. **Add the browser consent page and code exchange** ([docs/browser-login.md](docs/browser-login.md)), so nobody copies tokens.
+3. **Pass native tool calling through `/chat`** (`tools`, `tool_use`, `tool_result`), or add a `/v1/messages` endpoint compatible with Anthropic.
+4. **Add a stateless mode** with `system` and `messages[]`.
 
-With item 1, openapi-mod becomes usable. With item 2, it becomes as reliable as Claude Code on Anthropic's own API, billed to the Openapi® wallet.
+With item 1, openapi-mod becomes usable. With item 3, it becomes as reliable as Claude Code on Anthropic's own API, billed to the Openapi® wallet.

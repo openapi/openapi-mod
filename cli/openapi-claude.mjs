@@ -15,6 +15,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { createBridge, fileLogger } from "../src/bridge.mjs";
+import { browserLogin, endpoints } from "../src/browser-login.mjs";
 import { OAuthClient, OpenapiError } from "../src/openapi.mjs";
 import { chatScopes, credentialsPath, hosts, mask, removeCredentials, resolveToken, saveCredentials, storedCredentials } from "../src/config.mjs";
 import { DEFAULT_MODEL, OPENAPI_MODELS } from "../src/translate.mjs";
@@ -34,6 +35,8 @@ function parseArgs(argv) {
     if (a === "--sandbox") opts.sandbox = true;
     else if (a === "--debug") opts.debug = true;
     else if (a === "--json") opts.json = true;
+    else if (a === "--with-key") opts.withKey = true;
+    else if (a === "--no-browser") opts.noBrowser = true;
     else if (a === "--help" || a === "-h") opts.help = true;
     else if (["--model", "--small-model", "--max-credit", "--port", "--budget", "--ttl", "--email"].includes(a)) opts[a.slice(2).replace(/-(\w)/g, (_, x) => x.toUpperCase())] = argv[++i];
     else if (opts._.length === 0 && COMMANDS.includes(a)) opts._.push(a);
@@ -75,6 +78,48 @@ function explain(err) {
 // ------------------------------------------------------------------ login
 
 async function login(opts) {
+  if (opts.withKey) return loginWithKey(opts);
+  const env = envName(opts);
+  const emit = (event) => opts.json && process.stdout.write(JSON.stringify(event) + "\n");
+  if (!opts.json) {
+    console.log(`\n${bold("🔐 Openapi® sign-in for Claude Code")}  ${env === "sandbox" ? yellow("sandbox") : green("production")}\n`);
+    console.log(dim("Approve access on console.openapi.com: the token comes back here by itself."));
+    console.log(dim(`It only works for the AI Chat API, and is saved in ${credentialsPath()} (readable by you only).\n`));
+  }
+  try {
+    const result = await browserLogin({
+      env,
+      ttlDays: Number(opts.ttl || 30),
+      open: !opts.noBrowser,
+      onUrl: (url, opened) => {
+        emit({ event: "url", url, opened });
+        if (!opts.json) {
+          console.log(opened ? "Your browser is opening. If it does not, open this link:" : "Open this link in your browser:");
+          console.log(`\n  ${cyan(url)}\n`);
+          console.log(dim("Waiting for approval… (Ctrl+C to cancel)"));
+        }
+      },
+    });
+    saveCredentials(env, {
+      token: result.token,
+      scopes: result.scopes,
+      expireAt: result.expireAt,
+      via: "browser",
+      createdAt: new Date().toISOString(),
+    });
+    emit({ event: "done", env, expireAt: result.expireAt, token: mask(result.token) });
+    if (!opts.json) {
+      console.log(`\n${green("Signed in.")} Token ${mask(result.token)} valid until ${bold(fmtDate(result.expireAt))}.`);
+      console.log(`\nStart Claude Code on Openapi with:  ${cyan(`openapi-claude${env === "sandbox" ? " --sandbox" : ""}`)}\n`);
+    }
+  } catch (err) {
+    emit({ event: "error", message: err.message });
+    if (opts.json) process.exit(1);
+    throw new Error(`sign-in failed: ${err.message}\n  Console endpoint: ${endpoints(env).authorize}\n  Without a browser: openapi-claude login --with-key`);
+  }
+}
+
+async function loginWithKey(opts) {
   const env = envName(opts);
   const h = hosts(env);
   console.log(`\n${bold("🔐 Openapi® sign-in for Claude Code")}  ${env === "sandbox" ? yellow("sandbox") : green("production")}\n`);
@@ -282,7 +327,8 @@ async function run(opts) {
 function help() {
   console.log(`${bold("openapi-claude")} — Claude Code on the Openapi® AI Chat API
 
-  openapi-claude login [--sandbox] [--budget EUR] [--ttl DAYS]   sign in, create a token
+  openapi-claude login [--sandbox] [--ttl DAYS]                  sign in in the browser (console.openapi.com)
+  openapi-claude login --with-key [--budget EUR]                 sign in with email + API key (CI, servers)
   openapi-claude status                                          show saved tokens
   openapi-claude logout [--sandbox]                              forget (and revoke) the token
   openapi-claude models                                          list models

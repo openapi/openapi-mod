@@ -11,12 +11,15 @@ export type Mode = {
   busy: string | null
 }
 
-/** The sign-in pane's progress. */
+/** The sign-in pane's progress (browser sign-in). */
 export type LoginState = {
-  step: 'email' | 'key' | 'working' | 'done' | 'error'
+  step: 'starting' | 'waiting' | 'done' | 'error'
   env: OpenapiEnv
-  email: string
-  lines: string[]
+  /** The consent page on console.openapi.com, once ready. */
+  url: string | null
+  /** Whether a browser was opened on it. */
+  opened: boolean
+  expireAt: number | string | null
   error: string | null
 }
 

@@ -32,8 +32,8 @@ const mode = atom(
 )
 const login = atom(
   { plugin: 'openapi-mod', key: 'login' } as const,
-  { step: 'email', env: 'production', email: '', lines: [], error: null } as LoginState,
-  { shape: 'login-1' },
+  { step: 'starting', env: 'production', url: null, opened: false, expireAt: null, error: null } as LoginState,
+  { shape: 'login-2' },
 )
 const usage = atom({ plugin: 'openapi-mod', key: 'usage' } as const, null as Usage | null, { shape: 'usage-1' })
 
@@ -49,20 +49,6 @@ const host = (env: OpenapiEnv, service: 'oauth' | 'ai') => `${env === 'sandbox' 
 const euro = (n: number) => `€ ${n.toFixed(n > 0 && n < 0.1 ? 4 : 2)}`
 const tokens = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n))
 const envLabel = (env: OpenapiEnv) => (env === 'sandbox' ? 'sandbox' : 'production')
-
-const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-function base64(text: string): string {
-  const bin = unescape(encodeURIComponent(text)) // UTF-8 bytes as chars
-  let out = ''
-  for (let i = 0; i < bin.length; i += 3) {
-    const [a, b, c] = [bin.charCodeAt(i), bin.charCodeAt(i + 1), bin.charCodeAt(i + 2)]
-    const n = (a << 16) | ((b || 0) << 8) | (c || 0)
-    out += B64.charAt((n >> 18) & 63) + B64.charAt((n >> 12) & 63)
-    out += i + 1 < bin.length ? B64.charAt((n >> 6) & 63) : '='
-    out += i + 2 < bin.length ? B64.charAt(n & 63) : '='
-  }
-  return out
-}
 
 function randomHex(bytes: number): string {
   const buf = new Uint8Array(bytes)
@@ -96,40 +82,10 @@ async function hasToken($: EngineInterface, env: OpenapiEnv): Promise<boolean> {
   return Boolean(env === 'sandbox' ? await $.env.get('OPENAPI_SANDBOX_TOKEN') : await $.env.get('OPENAPI_TOKEN'))
 }
 
-async function saveCredentials($: EngineInterface, env: OpenapiEnv, entry: Record<string, unknown>) {
-  const dir = await configDir($)
-  const file = `${dir}/credentials.json`
-  const all = (await readCredentials($)) as Record<string, unknown>
-  all[env] = entry
-  await $.process.run(['mkdir', '-p', '-m', '700', dir])
-  await $.fs.write(file, JSON.stringify(all, null, 2) + '\n')
-  await $.process.run(['chmod', '600', file])
-}
-
 async function removeCredentials($: EngineInterface, env: OpenapiEnv) {
   const all = (await readCredentials($)) as Record<string, unknown>
   delete all[env]
   await $.fs.write(`${await configDir($)}/credentials.json`, JSON.stringify(all, null, 2) + '\n')
-}
-
-async function oauthCall($: EngineInterface, env: OpenapiEnv, auth: string, method: string, path: string, body?: unknown) {
-  const res = await $.http.fetch(`https://${host(env, 'oauth')}${path}`, {
-    method,
-    headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    timeoutMs: 30_000,
-  })
-  let json: { success?: boolean; message?: string; error?: unknown; data?: unknown } = {}
-  try {
-    json = JSON.parse(res.text)
-  } catch {
-    json = { success: false, message: `HTTP ${res.status}` }
-  }
-  if (!res.ok || json.success === false) {
-    const why = res.status === 401 ? 'email or API key not accepted' : json.message || `HTTP ${res.status}`
-    throw new Error(why)
-  }
-  return json.data
 }
 
 async function setLogin($: EngineInterface, patch: Partial<LoginState> | ((l: LoginState) => Partial<LoginState>)) {
@@ -142,51 +98,96 @@ async function setMode($: EngineInterface, patch: Partial<Mode>) {
 
 // ------------------------------------------------------------------- login
 
-async function openLogin($: EngineInterface, env: OpenapiEnv) {
-  const email = (await $.env.get('OPENAPI_USERNAME')) ?? (await $.env.get('OPENAPI_EMAIL')) ?? ''
-  await setLogin($, { step: 'email', env, email, lines: [], error: null })
-  await $.ui.open({ id: LOGIN_PANE, title: `Openapi® · sign in (${envLabel(env)})`, focus: true, closeOnEscape: true })
+type LoginChild = Awaited<ReturnType<EngineInterface['process']['open']>>['token']
+let loginChild: LoginChild | undefined
+
+async function childEnv($: EngineInterface): Promise<Record<string, string>> {
+  // hookEnv carries the session's environment, OPENAPI_MOD_* overrides included.
+  return { ...(await $.process.hookEnv()) }
 }
 
-async function runLogin($: EngineInterface, env: OpenapiEnv, email: string, apiKey: string) {
-  const say = (line: string) => setLogin($, l => ({ lines: [...l.lines, line] }))
-  await setLogin($, { step: 'working', lines: [], error: null })
+/**
+ * Browser sign-in: runs `openapi-claude login --json`, which listens on a
+ * loopback port, opens console.openapi.com's consent page and waits for the
+ * redirect with the code. The pane only shows the link and the outcome.
+ */
+async function openLogin($: EngineInterface, env: OpenapiEnv) {
+  await cancelLogin($)
+  await setLogin($, { step: 'starting', env, url: null, opened: false, expireAt: null, error: null })
+  await $.ui.open({ id: LOGIN_PANE, title: `Openapi® · sign in (${envLabel(env)})`, focus: true, closeOnEscape: true })
+  const argv = ['node', `${$.plugin.root}/cli/openapi-claude.mjs`, 'login', '--json']
+  if (env === 'sandbox') argv.push('--sandbox')
   try {
-    const auth = base64(`${email}:${apiKey}`)
-    const wallet = (await oauthCall($, env, auth, 'GET', '/wallet')) as { credit?: number } | null
-    await say(`✓ Account verified · wallet ${euro(wallet?.credit ?? 0)}`)
-
-    const wanted = [`POST:${host(env, 'ai')}/chat`, `DELETE:${host(env, 'ai')}/chat`]
-    try {
-      const list = ((await oauthCall($, env, auth, 'GET', '/scopes?limit=5000')) ?? []) as Array<string | { scope?: string }>
-      const names = list.map(s => (typeof s === 'string' ? s : s.scope ?? ''))
-      if (!wanted.some(w => names.includes(w))) {
-        throw new Error(`your account has no access to ${host(env, 'ai')}/chat yet: enable the AI service at console.openapi.com`)
-      }
-      await say('✓ AI Chat service enabled')
-    } catch (err) {
-      if (String((err as Error).message).includes('AI service')) throw err
-      await say('… could not list scopes, trying anyway')
-    }
-
-    const created = (await oauthCall($, env, auth, 'POST', '/tokens', {
-      name: 'claude-code (openapi-mod)',
-      scopes: wanted,
-      ttl: 30 * 86400,
-    })) as { token: string; expireAt?: number | string; scopes?: string[] }
-    await saveCredentials($, env, {
-      token: created.token,
-      email,
-      name: 'claude-code (openapi-mod)',
-      scopes: created.scopes ?? wanted,
-      expireAt: created.expireAt,
-      createdAt: new Date().toISOString(),
-    })
-    await say(`✓ Token created (${created.token.slice(0, 4)}…${created.token.slice(-4)}), valid for 30 days`)
-    await setLogin($, { step: 'done' })
-  } catch (err) {
-    await setLogin($, { step: 'error', error: (err as Error).message })
+    const { token } = await $.process.open({ argv, env: await childEnv($) })
+    loginChild = token
+    void watchLogin($, token)
+  } catch (error) {
+    loginChild = undefined
+    await setLogin($, { step: 'error', error: `could not start the sign-in: ${(error as Error).message}` })
   }
+}
+
+/** Reads the sign-in process's JSON events into the pane's state. */
+async function watchLogin($: EngineInterface, token: LoginChild) {
+  try {
+    let buffer = ''
+    let err = ''
+    while (loginChild === token) {
+      const piece = await $.process.read({ token, as: 'text' })
+      if ('exit' in piece) {
+        if (loginChild === token) {
+          loginChild = undefined
+          const s = await read($, login)
+          if (s.step !== 'done' && s.step !== 'error') {
+            await setLogin($, { step: 'error', error: err.trim().split('\n').pop() || 'the sign-in stopped' })
+          }
+        }
+        return
+      }
+      if (!('text' in piece)) continue
+      if (piece.stream === 'stderr') {
+        err += piece.text
+        continue
+      }
+      buffer += piece.text
+      let nl: number
+      while ((nl = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, nl)
+        buffer = buffer.slice(nl + 1)
+        let ev: { event?: string; url?: string; opened?: boolean; expireAt?: number | string; message?: string }
+        try {
+          ev = JSON.parse(line)
+        } catch {
+          continue
+        }
+        if (ev.event === 'url') await setLogin($, { step: 'waiting', url: ev.url ?? null, opened: Boolean(ev.opened) })
+        else if (ev.event === 'done') {
+          await setLogin($, { step: 'done', expireAt: ev.expireAt ?? null })
+          $.ui.toast('Signed in to Openapi®.')
+        } else if (ev.event === 'error') await setLogin($, { step: 'error', error: ev.message ?? 'sign-in failed' })
+      }
+    }
+  } catch (error) {
+    if (loginChild === token) loginChild = undefined
+    await setLogin($, { step: 'error', error: (error as Error).message })
+  }
+}
+
+async function cancelLogin($: EngineInterface) {
+  const child = loginChild
+  loginChild = undefined
+  if (!child) return
+  try {
+    await $.process.signal({ token: child, signal: 'SIGTERM', to: 'child' })
+  } catch {
+    // already gone
+  }
+}
+
+function formatDate(v: number | string | null): string {
+  if (v == null) return 'in 30 days'
+  const d = typeof v === 'number' ? new Date(v < 1e12 ? v * 1000 : v) : new Date(v)
+  return isNaN(d.getTime()) ? String(v) : d.toISOString().slice(0, 10)
 }
 
 // ------------------------------------------------------------------ bridge
@@ -399,7 +400,7 @@ export const register: Register = on => {
     chosenModel = m.model
     await setMode($, { env: startEnv, isActive: false, busy: null })
     if (!(await hasToken($, startEnv))) {
-      $.ui.toast('New: click (>_) at the bottom right, or type /openapi, to use Openapi® as your provider.', { timeoutMs: 8000 })
+      $.ui.toast('New: click (>_) above the prompt on the right, or type /openapi, to use Openapi® as your provider.', { timeoutMs: 8000 })
     }
     return next(e)
   })
@@ -425,35 +426,31 @@ export const register: Register = on => {
     return result
   })
 
-  // The badge, beside the prompt (terminal fullscreen layout, desktop).
+  // The badge. A zero-width cell beside the prompt takes no columns from the
+  // input; the badge floats from it, anchored just above the prompt's right
+  // corner, so Claude Code's layout does not move (terminal fullscreen, desktop).
   on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
     if (e.surface !== 'terminal' && e.surface !== 'desktop') return next(e)
-    const { Client } = $.ui.resolve(e)
+    const { Box, Client } = $.ui.resolve(e)
     const m = await read($, mode)
     const label = m.busy ? ' (>_) … ' : m.isActive ? (m.env === 'sandbox' ? ' (>_) sandbox ' : ' (>_) Openapi ') : ' (>_) '
-    if (e.props.maxColumns < label.length) return next(e)
-    return <Client key="openapi-badge" module="./badge.tsx" props={{ isActive: m.isActive, label }} />
-  })
-
-  // Without the fullscreen layout there is no cell beside the prompt: show
-  // the badge at the right end of the status line instead (/openapi opens the menu).
-  on('ui.render', { component: 'StatusLine' }, async ($, e, next) => {
-    if (e.viewport?.isFullscreen) return next(e)
-    const { Box, Text } = $.ui.resolve(e)
-    const m = await read($, mode)
-    const label = m.isActive ? (m.env === 'sandbox' ? ' (>_) sandbox ' : ' (>_) Openapi ') : ' (>_) '
-    const engine = await next(e)
+    if (e.props.floatColumns < label.length || e.props.floatRows < 1) return next(e)
     return (
-      <Box flexDirection="row" width="100%">
-        <Box flexGrow={1}>{engine}</Box>
-        <Text dimColor>/openapi </Text>
-        <Box backgroundColor={PURPLE}>
-          <Text color="#FFFFFF" bold>
-            {label}
-          </Text>
+      <Box width={0}>
+        <Box position="absolute" anchor="above" right={0}>
+          <Client key="openapi-badge" module="./badge.tsx" props={{ isActive: m.isActive, label }} />
         </Box>
       </Box>
     )
+  })
+
+  // Classic layout: no cell beside the prompt and no clicks. Add a short
+  // hint at the end of the existing hint line instead of a row of our own.
+  on('ui.render', { component: 'PromptHint' }, async ($, e, next) => {
+    if (e.viewport?.isFullscreen || e.props.isDraft) return next(e)
+    const m = await read($, mode)
+    const tail = m.isActive ? `(>_) Openapi on · /openapi` : '(>_) /openapi'
+    return next({ ...e, props: { ...e.props, tail } })
   })
 
   on('ui.message', ($, e, next) => {
@@ -465,85 +462,64 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // The sign-in pane.
+  // The sign-in pane: a link, a wait, an outcome. No fields to fill in.
   on('ui.render', { component: 'Pane', requestId: LOGIN_PANE }, async ($, e) => {
-    const { Box, Text, Input, Button } = $.ui.resolve(e)
+    const { Box, Text, Button, Link } = $.ui.resolve(e)
     const s = await read($, login)
-    const where = envLabel(s.env)
-    const intro = (
+    const head = (
       <Box flexDirection="column" marginBottom={1}>
         <Text bold color={PURPLE}>
-          (&gt;_) Sign in to Openapi® ({where})
+          (&gt;_) Sign in to Openapi® ({envLabel(s.env)})
         </Text>
-        <Text dimColor>Your API key is used once, to create a token that only works for the AI Chat API.</Text>
-        <Text dimColor>Only the token is saved, never the key, and none of this enters the conversation.</Text>
-        <Text dimColor>Email and {s.env === 'sandbox' ? 'sandbox ' : ''}API key: console.openapi.com → API keys</Text>
+        <Text dimColor>Approve access on console.openapi.com: Claude Code receives the token by itself.</Text>
+        <Text dimColor>The token only works for the AI Chat API. Nothing of it enters the conversation.</Text>
       </Box>
     )
-    if (s.step === 'email') {
+    if (s.step === 'starting') {
       return (
         <Box flexDirection="column">
-          {intro}
-          <Input
-            key="openapi-email"
-            label="Email"
-            placeholder="your Openapi email"
-            value={s.email}
-            autoFocus
-            onSubmit={value => void setLogin($, { email: value.trim(), step: value.trim() ? 'key' : 'email' })}
-          />
+          {head}
+          <Text dimColor>Preparing the sign-in link…</Text>
         </Box>
       )
     }
-    if (s.step === 'key') {
+    if (s.step === 'waiting') {
       return (
         <Box flexDirection="column">
-          {intro}
-          <Text>Email: {s.email}</Text>
-          <Input
-            key="openapi-apikey"
-            label={s.env === 'sandbox' ? 'Sandbox API key' : 'API key'}
-            placeholder="paste the key and press Enter"
-            autoFocus
-            onSubmit={value => void (value.trim() && runLogin($, s.env, s.email, value.trim()))}
+          {head}
+          <Text>{s.opened ? 'Your browser is open on the consent page. If not, open this link:' : 'Open this link in your browser:'}</Text>
+          {s.url && <Link href={s.url} label="→ Approve access on console.openapi.com" />}
+          <Box marginTop={1}>
+            <Text dimColor>Waiting for your approval…</Text>
+          </Box>
+          <Button
+            key="openapi-cancel"
+            label="Cancel"
+            onPress={() =>
+              void (async () => {
+                await cancelLogin($)
+                await $.ui.close({ id: LOGIN_PANE })
+              })()
+            }
           />
-          <Button key="openapi-back" label="Back" onPress={() => void setLogin($, { step: 'email' })} />
-        </Box>
-      )
-    }
-    const lines = (
-      <Box flexDirection="column">
-        {s.lines.map(line => (
-          <Text>{line}</Text>
-        ))}
-      </Box>
-    )
-    if (s.step === 'working') {
-      return (
-        <Box flexDirection="column">
-          {intro}
-          {lines}
-          <Text dimColor>…</Text>
         </Box>
       )
     }
     if (s.step === 'error') {
       return (
         <Box flexDirection="column">
-          {intro}
-          {lines}
+          {head}
           <Text color="red">✗ {s.error}</Text>
-          <Button key="openapi-retry" label="Try again" onPress={() => void setLogin($, { step: 'key', lines: [], error: null })} />
+          <Button key="openapi-retry" label="Try again" onPress={() => void openLogin($, s.env)} />
           <Button key="openapi-close" label="Close" onPress={() => void $.ui.close({ id: LOGIN_PANE })} />
         </Box>
       )
     }
     return (
       <Box flexDirection="column">
-        {intro}
-        {lines}
+        {head}
         <Text color="green" bold>
-          Signed in.
+          ✓ Signed in. Token valid until {formatDate(s.expireAt)}.
         </Text>
         <Button
           key="openapi-activate"
@@ -574,7 +550,7 @@ export const register: Register = on => {
     }
     if (sub === 'login') {
       await openLogin($, e.args.includes('sandbox') ? 'sandbox' : m.env)
-      return { text: 'Openapi sign-in: fill in the pane.' }
+      return { text: 'Openapi sign-in: approve access in your browser.' }
     }
     if (sub === 'status') {
       await showCost($)

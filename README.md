@@ -42,7 +42,7 @@ We think [Claude Code](https://claude.com/claude-code) is the best **agent harne
 
 **openapi-mod** joins the two:
 
-- 🔐 **Guided sign-in.** `openapi-claude login` turns your email and API key into an access token limited to the Chat API, with an optional total budget. It never stores the API key.
+- 🔐 **Sign in from the browser.** Approve access on console.openapi.com and the token comes back to Claude Code by itself (OAuth 2.0 + PKCE, loopback redirect). No token to copy, no API key to paste.
 - 🧠 **Claude Code on Openapi® credit.** Every model request goes through the Openapi® Chat API and is billed to your wallet. You can even pick a GPT or Gemini model as the agent's brain.
 - 🛠️ **Tools work, even without native tool calling.** The bridge describes Claude Code's tools inside the message and turns the model's `<tool_call>` blocks back into real tool calls.
 - 💶 **Spending in sight.** The status line shows what the session has spent, and `/openapi` gives the details.
@@ -53,7 +53,10 @@ We think [Claude Code](https://claude.com/claude-code) is the best **agent harne
 You start Claude Code as always, on Anthropic. In the bottom-right corner, beside the prompt, sits a small purple badge:
 
 ```text
-                                                                          ▐ (>_) ▌
+                                                                            (>_)
+ ╭──────────────────────────────────────────────────────────────────────────────╮
+ │ >                                                                            │
+ ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
 Click it (or type `/openapi`) and a menu opens:
@@ -64,11 +67,11 @@ Click it (or type `/openapi`) and a menu opens:
 | Signed in, Openapi off | **Use Openapi as provider** · Change model · Account and environment · Cancel |
 | Openapi on | **Back to Anthropic** · Change model · Session cost · Account and environment |
 
-- **Sign-in** opens a pane inside Claude Code: email, API key, done. The key is used once to create a token limited to the AI Chat API. Only that token is saved, and nothing of it enters the conversation.
+- **Sign-in** opens your browser on console.openapi.com's consent page, with the link also shown in a pane in case the browser does not open. Click **Allow**: the token, limited to the AI Chat API, comes back to Claude Code by itself, the tab closes, and nothing of it enters the conversation. See [docs/browser-login.md](docs/browser-login.md).
 - **Use Openapi** switches the provider mid-session: from the next message, Claude Code's model requests go to the Openapi® AI Chat API and are billed to your wallet. The badge turns to `(>_) Openapi`, and the status line shows the estimated cost.
 - **Back to Anthropic** switches back. The conversation stays the same.
 
-The badge needs Claude Code's fullscreen layout (`/tui fullscreen`, or `CLAUDE_CODE_NO_FLICKER=1`), which takes mouse clicks. In the classic layout it shows at the right end of the status line, and `/openapi` opens the menu.
+The badge floats just above the prompt's right corner, so it takes no room from Claude Code's layout. It needs the fullscreen layout (`/tui fullscreen`, or `CLAUDE_CODE_NO_FLICKER=1`), which takes mouse clicks. In the classic layout the hint line ends with `(>_) /openapi`, and `/openapi` opens the menu.
 
 ## How it works
 
@@ -90,7 +93,7 @@ git clone https://github.com/openapi/openapi-mod && cd openapi-mod
 make test-ux
 ```
 
-`make test-ux` starts Claude Code with the mod in `fixtures/rust-hello`, a tiny Rust project to experiment on, as on a first install: it uses a fresh token store in `.ux/` and hides your `OPENAPI_*` variables, so the mod asks for everything. `make test-ux FRESH=0` keeps the token from the last run, and `make test-ux-classic` uses the classic layout.
+`make test-ux` starts Claude Code with the mod in `fixtures/rust-hello`, a tiny Rust project to experiment on, as on a first install: it uses a fresh token store in `.ux/` and hides your `OPENAPI_*` variables from Claude Code. Since console.openapi.com has no consent page yet, it also starts `dev/mock-console.mjs`, a local stand-in that issues real tokens with the keys in your shell (`make test-ux CONSOLE=real` skips it). `make test-ux FRESH=0` keeps the token from the last run, and `make test-ux-classic` uses the classic layout.
 
 Requirements: Node.js 18.17 or newer (for the bridge), and [Claude Code](https://claude.com/claude-code).
 
@@ -106,14 +109,15 @@ If you want Openapi from the first message, without the badge:
 
 ```bash
 npm install -g github:openapi/openapi-mod
-openapi-claude login            # in the terminal: email + API key → token
+openapi-claude login            # approve in the browser (or --with-key on servers)
 openapi-claude                  # Claude Code on Openapi from the start
 ```
 
 ### `openapi-claude` reference
 
 ```text
-openapi-claude login [--sandbox] [--budget EUR] [--ttl DAYS]   sign in, create a token
+openapi-claude login [--sandbox] [--ttl DAYS]                  sign in in the browser
+openapi-claude login --with-key [--budget EUR]                 sign in with email + API key
 openapi-claude status                                          show saved tokens
 openapi-claude logout [--sandbox]                              forget (and revoke) the token
 openapi-claude models                                          list models
@@ -136,7 +140,8 @@ The token comes from `openapi-claude login`, which saves it in `~/.config/openap
 
 | Piece | Status |
 | --- | --- |
-| Guided token creation (OAuth v2, sandbox and production), in the mod and in the CLI | ✅ works, tested in sandbox |
+| Browser sign-in (PKCE + loopback), in the mod and in the CLI | ✅ works against the local mock console; ⏳ needs the console's consent page |
+| Sign-in with email + API key (`--with-key`) | ✅ works, tested in sandbox |
 | Bridge: Anthropic Messages API ↔ Chat API, streaming included | ✅ works, tested in sandbox |
 | Tool emulation in the message (`<tool_call>` / `<tool_result>`) | ✅ works, covered by offline tests; needs real-model tuning |
 | Mod: (>_) badge, menu, sign-in pane, provider switch | ✅ switch tested headless (on → Openapi, off → Anthropic) |
@@ -157,6 +162,9 @@ make test-ux                      # try it by hand, as a first-time user
 | `src/bridge.mjs` | The local Anthropic-compatible server |
 | `src/openapi.mjs` | OAuth v2 and Chat API clients |
 | `src/config.mjs` | Token storage, hosts and scopes |
+| `src/browser-login.mjs` | Browser sign-in: PKCE, loopback callback, code exchange |
+| `dev/mock-console.mjs` | Local stand-in for console.openapi.com's consent page |
+| `docs/browser-login.md` | The endpoints we propose for console.openapi.com |
 | `.claude-plugin/`, `hooks/register.tsx`, `hooks/badge.tsx`, `types/` | The Claude Code mod |
 | `fixtures/rust-hello/` | Rust project for `make test-ux` |
 | `Makefile` | `make test`, `make validate`, `make test-ux` |
