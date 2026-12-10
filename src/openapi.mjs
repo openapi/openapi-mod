@@ -85,13 +85,13 @@ export class ChatClient {
    * POST /chat with streaming. Calls onDelta(text) for each piece and
    * resolves to the `done` payload (ChatResponse). Throws OpenapiError.
    */
-  async chatStream(body, { onDelta, signal } = {}) {
+  async chatStream(body, { onDelta, signal, session } = {}) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(new Error("timeout")), this.timeoutMs);
     const onAbort = () => ctrl.abort(signal.reason);
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      const res = await fetch(this.base + "/chat", {
+      const res = await fetch(this.base + "/chat" + (session ? `/${encodeURIComponent(session)}` : ""), {
         method: "POST",
         headers: this.#headers("text/event-stream"),
         body: JSON.stringify({ ...body, stream: true }),

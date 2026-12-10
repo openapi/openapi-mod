@@ -46,8 +46,11 @@ export type Usage = {
   /** Included calls, counted down from sign-in; null when the account has none. */
   freeCalls: { available: number; total: number; used: number } | null
   paidRequests: number
+  /** Cost of the current prompt: the person's message and its tool rounds. */
+  promptCost: number
+  promptRequests: number
   largestInput: number
-  history: { at: string; model: string; inputTokens: number; cachedInputTokens: number; outputTokens: number; cost: number; included: boolean }[]
+  history: { at: string; model: string; inputTokens: number; cachedInputTokens: number; outputTokens: number; cost: number; included: boolean; sentChars: number; reused: boolean }[]
 }
 
 declare module 'claude-code' {

@@ -3,7 +3,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 
-let fake, bridge, base, lastBody, nextAnswer;
+let fake, bridge, base, lastBody, nextAnswer, lastUrl;
 
 before(async () => {
   fake = createServer(async (req, res) => {
@@ -11,6 +11,7 @@ before(async () => {
     for await (const c of req) raw += c;
     if (req.method === "DELETE") return res.end("{}");
     lastBody = JSON.parse(raw);
+    lastUrl = req.url;
     res.writeHead(200, { "content-type": "text/event-stream" });
     const answer = nextAnswer;
     for (let i = 0; i < answer.length; i += 7) res.write(`event: delta\ndata: ${JSON.stringify({ text: answer.slice(i, i + 7) })}\n\n`);
@@ -106,4 +107,22 @@ test("included calls count down before euros", async () => {
   assert.equal(u.history.length, 1);
   assert.equal(u.history[0].included, false);
   b.server.close();
+});
+
+test("a growing conversation reuses the Openapi session and sends only the new turns", async () => {
+  const post = (messages) =>
+    fetch(`${base}/v1/messages`, { method: "POST", headers: { "x-api-key": "local" }, body: JSON.stringify({ system: "SYS", messages }) }).then((r) => r.json());
+  const first = [{ role: "user", content: "first question here" }];
+  nextAnswer = "first answer";
+  await post(first);
+  assert.equal(lastUrl, "/chat");
+  assert.match(lastBody.message, /SYS/);
+  nextAnswer = "second answer";
+  await post([...first, { role: "assistant", content: "first answer" }, { role: "user", content: "follow up" }]);
+  assert.equal(lastUrl, "/chat/s1");
+  assert.doesNotMatch(lastBody.message, /SYS|first question/);
+  assert.match(lastBody.message, /follow up/);
+  // An edited history starts over.
+  await post([{ role: "user", content: "first question here" }, { role: "assistant", content: "changed" }, { role: "user", content: "x" }]);
+  assert.equal(lastUrl, "/chat");
 });

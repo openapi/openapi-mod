@@ -14,7 +14,7 @@
 
 import { createServer } from "node:http";
 import { createHash, randomBytes } from "node:crypto";
-import { esc, maskEmail, page } from "../src/pages.mjs";
+import { esc, maskEmail, page, scopeRow } from "../src/pages.mjs";
 
 const port = Number(process.argv[process.argv.indexOf("--port") + 1]) || 8765;
 const codes = new Map(); // code -> { challenge, redirectUri, scopes, ttl, name, clientId, at }
@@ -36,36 +36,61 @@ function account(sandbox) {
   return { email, key, isReal: Boolean(email && key), keyName: sandbox ? "OPENAPI_SANDBOX_KEY" : "OPENAPI_KEY" };
 }
 
-function consentPage(q) {
+async function walletCredit(sandbox) {
+  const who = account(sandbox);
+  if (!who.isReal) return null;
+  try {
+    const r = await fetch(`https://${sandbox ? "test." : ""}oauth.openapi.com/wallet`, {
+      headers: { authorization: "Basic " + Buffer.from(`${who.email}:${who.key}`).toString("base64") },
+    });
+    return (await r.json()).data?.credit ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function consentPage(q) {
   const scopes = (q.get("scope") || "").split(" ").filter(Boolean);
   const sandbox = scopes.some((s) => s.includes("test."));
   const who = account(sandbox);
   const hidden = [...q.entries()].map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`).join("");
   const days = Math.round(Number(q.get("ttl") || 2592000) / 86400);
-  const notice = who.isReal
-    ? `<b>Local test page.</b> console.openapi.com does not have this page yet, so <code>make test-ux</code> runs this stand-in on your machine. ` +
-      `On the real console you would already be signed in; here, “you” are the account in the shell that started <code>make test-ux</code> ` +
-      `(<b>${esc(maskEmail(who.email))}</b>, with <code>OPENAPI_USERNAME</code> and <code>${who.keyName}</code>). ` +
-      `<b>Allow</b> creates a real ${sandbox ? "sandbox " : ""}token on that account.`
-    : `<b>Local test page.</b> console.openapi.com does not have this page yet. No Openapi credentials were found in the shell, so <b>Allow</b> hands out a <b>fake</b> token: the sign-in works, the chat will not.`;
+  const callout = who.isReal
+    ? {
+        tone: "warning",
+        title: "Local test page, not console.openapi.com",
+        body:
+          `console.openapi.com does not have this page yet, so <code>make test-ux</code> runs this stand-in on your machine. ` +
+          `Here “you” are the account of the shell that started it (<b>${esc(maskEmail(who.email))}</b>, from <code>OPENAPI_USERNAME</code> and <code>${who.keyName}</code>). ` +
+          `<b>Allow</b> creates a real token on that account.`,
+      }
+    : {
+        tone: "warning",
+        title: "Local test page, not console.openapi.com",
+        body: "No Openapi credentials were found in the shell, so <b>Allow</b> hands out a <b>fake</b> token: the sign-in works, the chat does not.",
+      };
   return page({
     title: "Authorize Claude Code",
-    notice,
-    card: `<form method="post" action="/oauth/decide">${hidden}
-<div class="card-header"><span class="badge-term">(&gt;_)</span><h1>Claude Code wants to use your Openapi® account</h1></div>
-<div class="card-body">
-<dl>
-<dt>Application</dt><dd>Claude Code · openapi-mod <span class="muted">(${esc(q.get("client_id"))})</span></dd>
+    crumbs: ["Token", "Authorize"],
+    account: who.isReal ? maskEmail(who.email) : "test account",
+    credit: await walletCredit(sandbox),
+    hero: `<h2>Claude Code wants to use your Openapi® account.</h2>
+<p>openapi-mod asks for a token for the AI Chat API, so Claude Code can run on Openapi models. The token comes back to Claude Code by itself: nothing to copy.</p>
+<span class="status wait"><b>?</b> Waiting for your approval</span>`,
+    callout,
+    body: `<form method="post" action="/oauth/decide">${hidden}<div class="row">
+<div class="card outline-success"><div class="card-header">Permissions</div><div class="card-body">
+<h6>The token can only call</h6>${scopes.map(scopeRow).join("")}
+<p style="margin-top:.8rem">Calls are charged to your wallet as on the AI price list. You can revoke the token at any time from the console.</p>
+</div><div class="card-footer"><button class="btn btn-secondary" name="decision" value="deny">Deny</button><button class="btn btn-success" name="decision" value="allow" autofocus>Allow</button></div></div>
+<div class="card outline-info"><div class="card-header">Details</div><div class="card-body"><dl>
+<dt>Application</dt><dd>Claude Code · openapi-mod (${esc(q.get("client_id"))})</dd>
 <dt>Account</dt><dd>${esc(who.isReal ? maskEmail(who.email) : "test account (fake)")}</dd>
-<dt>Environment</dt><dd>${sandbox ? "Sandbox: free, sample answers" : "Production"}</dd>
-<dt>Token</dt><dd>${esc(q.get("token_name") || "claude-code")} · ${days} days</dd>
-</dl>
-<p>The token can <b>only</b>:</p>
-<ul class="scopes">${scopes.map((s) => `<li><code>${esc(s)}</code></li>`).join("")}</ul>
-<p class="muted">Calls use your AI Chat subscription first, then your wallet credit. You can revoke the token at any time from the console.</p>
-</div>
-<div class="card-footer"><button class="btn btn-default" name="decision" value="deny">Deny</button>
-<button class="btn btn-primary" name="decision" value="allow" autofocus>Allow</button></div></form>`,
+<dt>Environment</dt><dd>${sandbox ? "Sandbox (sample answers)" : "Production"}</dd>
+<dt>Token name</dt><dd>${esc(q.get("token_name") || "claude-code")}</dd>
+<dt>Valid for</dt><dd>${days} days</dd>
+<dt>Returns to</dt><dd>${esc(q.get("redirect_uri"))}</dd>
+</dl></div></div></div></form>`,
   });
 }
 
@@ -110,7 +135,7 @@ const server = createServer(async (req, res) => {
         res.writeHead(400, { "content-type": "text/plain" }).end("invalid authorization request");
         return;
       }
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(consentPage(q));
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(await consentPage(q));
       return;
     }
     if (req.method === "POST" && url.pathname === "/oauth/decide") {

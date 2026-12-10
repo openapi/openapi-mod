@@ -322,6 +322,14 @@ function startBridge(opts, { port = 0, localToken }) {
 async function bridgeOnly(opts) {
   const localToken = process.env.OPENAPI_MOD_BRIDGE_TOKEN || randomBytes(16).toString("hex");
   const b = await startBridge(opts, { port: Number(opts.port ?? 8787), localToken });
+  // On stop, close the server so the bridge deletes its Openapi chat sessions.
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.on(sig, () => {
+      b.server.close();
+      b.server.closeAllConnections?.();
+      setTimeout(() => process.exit(0), 1500).unref();
+    });
+  }
   if (opts.json) {
     // Machine-readable start line, read by the Claude Code mod.
     process.stdout.write(JSON.stringify({ url: b.url, env: b.env, model: b.model }) + "\n");

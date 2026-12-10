@@ -157,7 +157,12 @@ make test-ux SANDBOX=1            # also offer the sandbox in the menu
 
 The mod works on production only. The sandbox (`test.ai.openapi.com`, which always answers with the same sample text) is kept for developing the mod and stays hidden unless `OPENAPI_MOD_SANDBOX=1`: then the menu offers it, and the CLI accepts `--sandbox` or `OPENAPI_MOD_ENV=sandbox`.
 
-**Why a session costs what it costs.** `/chat` keeps no memory of Claude Code's earlier requests, so each request carries the whole conversation, Claude Code's instructions and the tool list: about 38k input tokens from the first message. The cost shown is the one Openapi returns for each answer.
+**Keeping the cost down.** Each prompt costs one request per tool round, and Claude Code's instructions and tools are large. The bridge therefore:
+
+- **leaves out MCP tools** and the context Claude Code attaches about them, and tools that make no sense behind it (Workflow, Cron, …); it shortens tool descriptions and the skills list (`OPENAPI_MOD_LEAN=0` sends everything, `OPENAPI_MOD_MCP_TOOLS=1` keeps MCP tools). Measured on `fixtures/rust-hello`: the first request goes from 61k to 30k characters;
+- **reuses the Openapi chat session** of a conversation and sends only the new turns (`OPENAPI_MOD_SESSIONS=0` turns it off); an edited or compacted history starts a new session.
+
+The status line shows the cost of the last prompt and of the session, as Openapi returns it for each answer.
 
 | Path | Contents |
 | --- | --- |

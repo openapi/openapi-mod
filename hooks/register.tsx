@@ -35,7 +35,7 @@ const login = atom(
   { step: 'starting', env: 'production', url: null, opened: false, expireAt: null, error: null, account: null, isLocalConsole: false, freeCalls: null } as LoginState,
   { shape: 'login-3' },
 )
-const usage = atom({ plugin: 'openapi-mod', key: 'usage' } as const, null as Usage | null, { shape: 'usage-2' })
+const usage = atom({ plugin: 'openapi-mod', key: 'usage' } as const, null as Usage | null, { shape: 'usage-3' })
 
 // Module variables: they start over on a reload, and so does the bridge.
 type ChildToken = Awaited<ReturnType<EngineInterface['process']['open']>>['token']
@@ -258,7 +258,8 @@ async function refreshUsage($: EngineInterface) {
     await update($, usage, () => u)
     const warn = u.lastError ? ' · ⚠ last request failed' : ''
     const free = u.freeCalls ? ` · ${u.freeCalls.available} included calls left` : ''
-    $.ui.status(`Openapi · ${bridge.env === 'sandbox' ? 'sandbox' : chosenModel}${free} · ${euro(u.cost)} charged${warn}`)
+    const prompt = u.promptRequests ? ` · last prompt ${euro(u.promptCost)} (${u.promptRequests} req)` : ''
+    $.ui.status(`Openapi · ${bridge.env === 'sandbox' ? 'sandbox' : chosenModel}${free}${prompt} · session ${euro(u.cost)}${warn}`)
   } catch {
     $.ui.status('Openapi · bridge not answering')
   }
@@ -343,11 +344,12 @@ async function showCost($: EngineInterface) {
     '',
     'last requests (what each one sent and cost):',
     ...u.history.slice(-8).map(
-      h => `  ${h.at.slice(11, 19)}  ${h.model.padEnd(18)} ${tokens(h.inputTokens).padStart(6)} in ${tokens(h.outputTokens).padStart(6)} out  ${h.included ? 'included' : euro(h.cost)}`,
+      h => `  ${h.at.slice(11, 19)}  ${h.model.padEnd(18)} ${tokens(h.inputTokens).padStart(6)} in ${tokens(h.outputTokens).padStart(6)} out  ${(h.included ? 'included' : euro(h.cost)).padEnd(9)} ${h.reused ? 'only new turns sent' : 'whole conversation sent'}`,
     ),
     '',
-    'Each request carries the whole conversation plus Claude Code\'s instructions and tool list',
-    `(largest so far ${tokens(u.largestInput)} tokens): /chat has no memory of earlier requests here.`,
+    `largest request so far: ${tokens(u.largestInput)} input tokens. A prompt costs one request per tool round.`,
+    'The bridge reuses the Openapi chat session and sends only new turns when it can; MCP tools are left out',
+    '(OPENAPI_MOD_MCP_TOOLS=1 keeps them). Input tokens still count the context the session holds.',
     'The amounts are the ones Openapi returns for each request, as in the console statistics.',
   ]
   if (u.lastError) lines.push(`last error: ${u.lastError}`)

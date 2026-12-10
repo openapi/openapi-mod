@@ -81,7 +81,7 @@ test("parseAnswer: invented tool_result stops parsing", () => {
 });
 
 test("parseAnswer: unreadable call counts as failure, unknown tool flagged", () => {
-  const r = parseAnswer('ok <tool_call>not json</tool_call><tool_call>{"name":"Nope","input":{}}</tool_call>', tools);
+  const r = parseAnswer('ok\n<tool_call>not json</tool_call><tool_call>{"name":"Nope","input":{}}</tool_call>', tools);
   assert.equal(r.failures, 1);
   assert.equal(r.calls.length, 1);
   assert.equal(r.calls[0].isKnown, false);
@@ -91,6 +91,30 @@ test("stream helpers hold back partial markers", () => {
   assert.equal(heldBackLength("hello <tool_c"), 7);
   assert.equal(heldBackLength("hello <"), 1);
   assert.equal(heldBackLength("hello"), 0);
-  assert.equal(firstMarker("a <tool_call> b"), 2);
-  assert.equal(firstMarker("a <tool_result x>"), 2);
+  assert.equal(firstMarker("a <tool_call> {\"name\""), 2);
+  assert.equal(firstMarker("a <tool_call> b"), -1);
+  assert.equal(firstMarker('a <tool_result name="x">'), 2);
+  assert.equal(heldBackLength("ok <tool_call>"), 11);
+});
+
+test("a tag quoted in prose or code is plain text", () => {
+  const prose = "The bridge turns the `<tool_call>` blocks into tool_use, and <tool_result> back.";
+  assert.equal(firstMarker(prose), -1);
+  const r = parseAnswer(prose, tools);
+  assert.equal(r.text, prose);
+  assert.equal(r.failures, 0);
+  assert.equal(firstMarker("Let me look.\n<tool_call>\n{}"), 13);
+});
+
+test("lean tools: no MCP tools, short descriptions, trimmed schemas", async () => {
+  const { buildPrefix } = await import("../src/translate.mjs");
+  const big = { name: "Bash", description: "x".repeat(900) + "\n\n" + "y".repeat(5000), input_schema: { $schema: "s", additionalProperties: false, properties: { c: { type: "string", description: "z".repeat(500) } } } };
+  const mcp = { name: "mcp__figma__use", description: "figma", input_schema: {} };
+  const lean = buildPrefix({ tools: [big, mcp] });
+  assert.ok(!lean.includes("mcp__figma__use"));
+  assert.ok(!lean.includes("y".repeat(100)));
+  assert.ok(!lean.includes("$schema"));
+  const full = buildPrefix({ tools: [big, mcp] }, { lean: false });
+  assert.ok(full.includes("mcp__figma__use") && full.includes("y".repeat(5000)));
+  assert.ok(buildPrefix({ tools: [big, mcp] }, { mcpTools: true }).includes("mcp__figma__use"));
 });

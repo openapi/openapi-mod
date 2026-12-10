@@ -36,7 +36,7 @@ ${CALL_OPEN}
 ${CALL_CLOSE}
 
 Rules:
-- The block holds one valid JSON object with "name" and "input". "input" must match the tool's input_schema. Escape JSON strings properly: newlines as \\n, quotes as \\", backslashes as \\\\.
+- Put ${CALL_OPEN} at the start of its own line. The block holds one valid JSON object with "name" and "input". "input" must match the tool's input_schema. Escape JSON strings properly: newlines as \\n, quotes as \\", backslashes as \\\\.
 - You may write a short sentence before your tool calls. To run independent tools in parallel, write several ${CALL_OPEN} blocks one after another.
 - After your last ${CALL_CLOSE}, stop writing at once. Never guess or invent a result: it is sent back to you in the next message, inside <tool_result> blocks.
 - Never write the tags ${CALL_OPEN}, ${CALL_CLOSE} or <tool_result> for any other purpose, not even to quote or explain them.
@@ -86,17 +86,123 @@ function renderToolCall(name, input) {
   return `${CALL_OPEN}\n${JSON.stringify({ name, input: input ?? {} })}\n${CALL_CLOSE}`;
 }
 
-function describeTools(tools, { mcpDescriptionMax = 400 } = {}) {
+// Keep a tool description short: its first paragraphs, up to max characters.
+function shortDescription(text, max) {
+  if (!max || text.length <= max) return text;
+  const cut = text.lastIndexOf("\n\n", max);
+  return (cut > max / 3 ? text.slice(0, cut) : text.slice(0, max)).trimEnd() + " …";
+}
+
+// Drop what a model does not need from a JSON schema: long property
+// descriptions are cut, $schema and additionalProperties go.
+function leanSchema(schema, max = 160) {
+  if (Array.isArray(schema)) return schema.map((s) => leanSchema(s, max));
+  if (!schema || typeof schema !== "object") return schema;
+  const out = {};
+  for (const [k, v] of Object.entries(schema)) {
+    if (k === "$schema" || k === "additionalProperties") continue;
+    if (k === "description" && typeof v === "string") out[k] = v.length > max ? v.slice(0, max).trimEnd() + " …" : v;
+    else out[k] = leanSchema(v, max);
+  }
+  return out;
+}
+
+/**
+ * The tools that go into the message. With lean (the default) MCP tools are
+ * left out unless mcpTools, descriptions are shortened and schemas trimmed:
+ * Claude Code's full list is tens of thousands of tokens, paid on every
+ * request.
+ */
+// Tools that make no sense behind the bridge (orchestration, schedules,
+// review reports): left out in lean mode.
+const LEAN_SKIP = new Set([
+  "Workflow", "ScheduleWakeup", "ReportFindings", "ListAgents", "CronCreate", "CronDelete", "CronList",
+  "RemoteTrigger", "PushNotification", "Monitor", "EnterWorktree", "ExitWorktree", "DeferredToolPlaceholder",
+]);
+
+export function selectTools(tools, { lean = true, mcpTools = false } = {}) {
+  return (tools || []).filter(
+    (t) =>
+      t && t.name && !t.type?.startsWith?.("web_search") &&
+      (!lean || !LEAN_SKIP.has(t.name)) &&
+      (mcpTools || !lean || !t.name.startsWith("mcp__")),
+  );
+}
+
+/**
+ * Lean mode trims the context Claude Code attaches to the person's messages:
+ * MCP server instructions and mcp__ entries go when MCP tools are left out,
+ * and each skill in the skills list keeps a one-line description.
+ */
+export function leanText(text, { lean = true, mcpTools = false } = {}) {
+  if (!lean || typeof text !== "string" || text.length < 2000) return text;
+  let t = text;
+  if (!mcpTools) {
+    t = t.replace(/# MCP Server Instructions\n[\s\S]*?(?=\n(?:# |The following skills)|$)/, "");
+    t = t.replace(/^mcp__\S*.*\n?/gm, "");
+  }
+  t = t.replace(/(The following skills are available[^\n]*\n)([\s\S]*?)(?=\n\n[^-\s]|$)/, (_, head, list) =>
+    head + list.replace(/^(- [^:\n]+: )(.{0,140})[^\n]*$/gm, (m, name, desc) => (m.length > name.length + 140 ? `${name}${desc.trimEnd()} …` : m)),
+  );
+  return t;
+}
+
+function describeTools(tools, { lean = true, descriptionMax = 1200, mcpDescriptionMax = 400 } = {}) {
   return tools
-    .filter((t) => t && t.name && !t.type?.startsWith?.("web_search")) // server tools cannot run here
     .map((t) => {
       let description = t.description || "";
-      if (t.name.startsWith("mcp__") && mcpDescriptionMax > 0 && description.length > mcpDescriptionMax) {
-        description = description.slice(0, mcpDescriptionMax).trimEnd() + " …";
-      }
-      return JSON.stringify({ name: t.name, description, input_schema: t.input_schema ?? {} });
+      if (t.name.startsWith("mcp__")) description = shortDescription(description, mcpDescriptionMax);
+      else if (lean) description = shortDescription(description, descriptionMax);
+      const input_schema = lean ? leanSchema(t.input_schema ?? {}) : t.input_schema ?? {};
+      return JSON.stringify({ name: t.name, description, input_schema });
     })
     .join("\n");
+}
+
+function renderTurn(msg, names, opts) {
+  const content = typeof msg.content === "string" ? [{ type: "text", text: msg.content }] : msg.content || [];
+  const out = [];
+  for (const b of content) {
+    if (!b) continue;
+    if (b.type === "text") out.push(msg.role === "assistant" ? b.text : leanText(b.text, opts));
+    else if (b.type === "tool_use") {
+      names.set(b.id, b.name);
+      out.push(renderToolCall(b.name, b.input));
+    } else if (b.type === "tool_result") {
+      const name = names.get(b.tool_use_id) || "unknown";
+      const err = b.is_error ? ' is_error="true"' : "";
+      out.push(`<tool_result name="${name}"${err}>\n${blockText(b.content)}\n</tool_result>`);
+    } else if (b.type === "image" || b.type === "document") out.push(blockText([b]));
+    // thinking and redacted_thinking blocks are not replayed
+  }
+  const body = out.join("\n\n").trim();
+  if (!body) return "";
+  const role = msg.role === "assistant" ? "assistant" : "user";
+  return `<${role}>\n${body}\n</${role}>`;
+}
+
+/** Each message of the request rendered as text ("" for an empty one). */
+export function renderTurns(req, opts = {}) {
+  const names = new Map(); // tool_use id -> tool name, to label results
+  return (req.messages || []).map((m) => renderTurn(m, names, opts));
+}
+
+/** The stable head of the message: system prompt, protocol and tools. */
+export function buildPrefix(req, opts = {}) {
+  const parts = [];
+  const sys = systemText(req.system);
+  if (sys) parts.push(`<system>\n${sys}\n</system>`);
+  const tools = selectTools(req.tools, opts);
+  if (tools.length) {
+    parts.push(`<tools>\n${PROTOCOL}\n\n## Available tools (one JSON object per line)\n\n${describeTools(tools, opts)}\n</tools>`);
+  }
+  return parts.join("\n\n");
+}
+
+function closing(hasTools) {
+  return hasTools
+    ? "Write the next assistant reply now: only its content, without the <assistant> tag. Use the tool protocol above when you need a tool."
+    : "Write the next assistant reply now: only its content, without the <assistant> tag.";
 }
 
 /**
@@ -105,65 +211,56 @@ function describeTools(tools, { mcpDescriptionMax = 400 } = {}) {
  * so the provider's prompt cache can serve it on the next request.
  */
 export function buildMessage(req, opts = {}) {
-  const parts = [];
-  const sys = systemText(req.system);
-  if (sys) parts.push(`<system>\n${sys}\n</system>`);
-
-  const tools = Array.isArray(req.tools) ? req.tools : [];
-  if (tools.length) {
-    parts.push(`<tools>\n${PROTOCOL}\n\n## Available tools (one JSON object per line)\n\n${describeTools(tools, opts)}\n</tools>`);
-  }
-
-  const names = new Map(); // tool_use id -> tool name, to label results
-  const turns = [];
-  for (const msg of req.messages || []) {
-    const content = typeof msg.content === "string" ? [{ type: "text", text: msg.content }] : msg.content || [];
-    const out = [];
-    for (const b of content) {
-      if (!b) continue;
-      if (b.type === "text") out.push(b.text);
-      else if (b.type === "tool_use") {
-        names.set(b.id, b.name);
-        out.push(renderToolCall(b.name, b.input));
-      } else if (b.type === "tool_result") {
-        const name = names.get(b.tool_use_id) || "unknown";
-        const err = b.is_error ? ' is_error="true"' : "";
-        out.push(`<tool_result name="${name}"${err}>\n${blockText(b.content)}\n</tool_result>`);
-      } else if (b.type === "image" || b.type === "document") out.push(blockText([b]));
-      // thinking and redacted_thinking blocks are not replayed
-    }
-    const body = out.join("\n\n").trim();
-    if (!body) continue;
-    const role = msg.role === "assistant" ? "assistant" : "user";
-    turns.push(`<${role}>\n${body}\n</${role}>`);
-  }
-  parts.push(`<conversation>\n${turns.join("\n\n")}\n</conversation>`);
-
-  parts.push(
-    tools.length
-      ? "Write the next assistant reply now: only its content, without the <assistant> tag. Use the tool protocol above when you need a tool."
-      : "Write the next assistant reply now: only its content, without the <assistant> tag.",
-  );
-  return parts.join("\n\n");
+  const prefix = buildPrefix(req, opts);
+  const turns = renderTurns(req, opts).filter(Boolean);
+  const hasTools = selectTools(req.tools, opts).length > 0;
+  return [prefix, `<conversation>\n${turns.join("\n\n")}\n</conversation>`, closing(hasTools)].filter(Boolean).join("\n\n");
 }
 
-/** Index of the first stop marker in text, or -1. */
+/**
+ * The message that continues an Openapi chat session which already holds the
+ * prefix and the turns before `from`: only the new turns are sent.
+ */
+export function buildContinuation(req, from, opts = {}) {
+  const turns = renderTurns(req, opts).slice(from).filter(Boolean);
+  const hasTools = selectTools(req.tools, opts).length > 0;
+  return [`<conversation continues>\n${turns.join("\n\n")}\n</conversation continues>`, closing(hasTools)].join("\n\n");
+}
+
+// Is the marker at index i a real one? It is when it starts a line, or when
+// what follows it is the call itself (a JSON object, or a result's name=).
+// A tag quoted in a sentence or in `code` is plain text.
+function isRealMarker(text, i, m) {
+  const lineStart = text.lastIndexOf("\n", i - 1) + 1;
+  if (/^[ \t]*$/.test(text.slice(lineStart, i))) return true;
+  const after = text.slice(i + m.length);
+  return m === CALL_OPEN ? /^\s*\{/.test(after) : /^ name="/.test(after);
+}
+
+/** Index of the first real stop marker in text, or -1. */
 export function firstMarker(text) {
   let best = -1;
   for (const m of STOP_MARKERS) {
-    const i = text.indexOf(m);
-    if (i !== -1 && (best === -1 || i < best)) best = i;
+    for (let i = text.indexOf(m); i !== -1; i = text.indexOf(m, i + 1)) {
+      if (isRealMarker(text, i, m)) {
+        if (best === -1 || i < best) best = i;
+        break;
+      }
+    }
   }
   return best;
 }
 
 /**
- * How many trailing characters of text could be the start of a stop marker:
- * they are held back while streaming, until the next piece decides.
+ * How many trailing characters must wait for the next piece while streaming:
+ * the start of a possible marker, or a whole marker whose next character has
+ * not arrived yet.
  */
 export function heldBackLength(text) {
   let hold = 0;
   for (const m of STOP_MARKERS) {
+    const whole = text.match(new RegExp(`${m.replace(/[<>/]/g, "\\$&")}\\s*$`));
+    if (whole) hold = Math.max(hold, whole[0].length);
     for (let n = Math.min(m.length - 1, text.length); n > 0; n--) {
       if (text.endsWith(m.slice(0, n))) {
         hold = Math.max(hold, n);
@@ -174,7 +271,6 @@ export function heldBackLength(text) {
   return hold;
 }
 
-/** Escape raw control characters that appear inside JSON strings. */
 function repairJson(s) {
   let out = "";
   let inString = false;
@@ -234,7 +330,13 @@ export function parseAnswer(answer, tools = []) {
   if (cut !== -1) {
     let rest = answer.slice(cut);
     // Ignore everything from an invented <tool_result> onwards.
-    const fake = rest.indexOf(RESULT_OPEN);
+    let fake = -1;
+    for (let i = rest.indexOf(RESULT_OPEN); i !== -1; i = rest.indexOf(RESULT_OPEN, i + 1)) {
+      if (isRealMarker(rest, i, RESULT_OPEN)) {
+        fake = i;
+        break;
+      }
+    }
     if (fake !== -1) rest = rest.slice(0, fake);
     let pos = 0;
     while (true) {

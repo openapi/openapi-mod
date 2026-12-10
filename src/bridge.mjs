@@ -6,19 +6,29 @@
 //   GET  /v1/models                 the Openapi models
 //   GET  /openapi/usage             spending so far (read by the mod)
 //
-// Each request opens a fresh chat session (Claude Code always sends the
-// whole history), and the session is deleted once the answer is in.
+// Claude Code sends the whole history on every request. To avoid paying for
+// it again and again, the bridge keeps the Openapi chat session of each
+// conversation: when a request extends the previous one (same system prompt
+// and tools, same earlier turns), only the new turns are sent to
+// /chat/{session}. Anything else starts a new session. OPENAPI_MOD_SESSIONS=0
+// turns this off (one fresh session per request, deleted after the answer).
+//
+// Lean tools (default): MCP tools are left out (OPENAPI_MOD_MCP_TOOLS=1 keeps
+// them) and tool descriptions are shortened (OPENAPI_MOD_LEAN=0 sends all).
 
 import { createServer } from "node:http";
 import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { ChatClient, OpenapiError } from "./openapi.mjs";
 import { stateDir } from "./config.mjs";
 import {
   OPENAPI_MODELS,
+  buildContinuation,
   buildMessage,
+  buildPrefix,
+  renderTurns,
   estimateTokens,
   firstMarker,
   heldBackLength,
@@ -101,7 +111,18 @@ function sendJson(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 
-export function createBridge({ token, env = "production", model, smallModel, maxCredit, localToken, freeCalls = null, debug = false, log = () => {} }) {
+const sha = (s) => createHash("sha256").update(s).digest("hex");
+const MAX_SESSIONS = 12;
+
+export function createBridge({
+  token, env = "production", model, smallModel, maxCredit, localToken, freeCalls = null, debug = false, log = () => {},
+  lean = process.env.OPENAPI_MOD_LEAN !== "0",
+  mcpTools = process.env.OPENAPI_MOD_MCP_TOOLS === "1",
+  sessions: useSessions = process.env.OPENAPI_MOD_SESSIONS !== "0",
+}) {
+  const toolOpts = { lean, mcpTools };
+  // conversation key -> { session, count (turns the session holds), hash }
+  const chains = new Map();
   const chat = new ChatClient({ token, env });
   const usage = {
     env,
@@ -121,6 +142,8 @@ export function createBridge({ token, env = "production", model, smallModel, max
     // number known at sign-in: a call that costs nothing is an included one.
     freeCalls: freeCalls ? { available: freeCalls.available, total: freeCalls.total, used: 0 } : null,
     paidRequests: 0,
+    promptCost: 0, // what the current prompt (user message and its tool rounds) cost so far
+    promptRequests: 0,
     largestInput: 0,
     history: [], // last 50: { at, model, inputTokens, cachedInputTokens, outputTokens, cost, included }
   };
@@ -147,7 +170,17 @@ export function createBridge({ token, env = "production", model, smallModel, max
     const tools = Array.isArray(body.tools) ? body.tools : [];
     const chosen = req.headers["x-openapi-model"];
     const openapiModel = pickModel(body.model, typeof chosen === "string" ? chosen : undefined);
-    const message = buildMessage(body);
+    const prefix = buildPrefix(body, toolOpts);
+    const turns = renderTurns(body, toolOpts);
+    const key = sha(prefix + "\u0000" + (turns[0] || ""));
+    const chain = useSessions ? chains.get(key) : undefined;
+    const extends_ =
+      chain &&
+      turns.length > chain.count + 1 &&
+      body.messages[chain.count]?.role === "assistant" &&
+      sha(turns.slice(0, chain.count).join("\u0000")) === chain.hash;
+    let session = extends_ ? chain.session : null;
+    let message = session ? buildContinuation(body, chain.count + 1, toolOpts) : buildMessage(body, toolOpts);
     const chatBody = { model: openapiModel, message, answerFormat: "markdown" };
     if (maxCredit) chatBody.maxCredit = maxCredit;
     const id = msgId();
@@ -206,7 +239,18 @@ export function createBridge({ token, env = "production", model, smallModel, max
 
     let done;
     try {
-      done = await chat.chatStream(chatBody, { onDelta, signal: abort.signal });
+      try {
+        done = await chat.chatStream(chatBody, { onDelta, signal: abort.signal, session });
+      } catch (err) {
+        // The session is gone or expired (455/456): send the whole request.
+        if (!session || !(err instanceof OpenapiError) || ![455, 456].includes(err.status) || raw) throw err;
+        log(`session ${session} unusable (${err.status}): sending the whole conversation`);
+        chains.delete(key);
+        session = null;
+        message = buildMessage(body, toolOpts);
+        chatBody.message = message;
+        done = await chat.chatStream(chatBody, { onDelta, signal: abort.signal });
+      }
     } catch (err) {
       usage.requests++;
       usage.failedRequests++;
@@ -220,7 +264,18 @@ export function createBridge({ token, env = "production", model, smallModel, max
       }
       return sendJson(res, mapped.status, anthropicError(mapped.status, mapped.message));
     }
-    if (done.session) chat.deleteSession(done.session);
+    const reused = Boolean(session);
+    if (done.session && useSessions) {
+      const old = chains.get(key);
+      if (old && old.session !== done.session) chat.deleteSession(old.session);
+      chains.delete(key);
+      chains.set(key, { session: done.session, count: turns.length, hash: sha(turns.join("\u0000")) });
+      while (chains.size > MAX_SESSIONS) {
+        const [k, v] = chains.entries().next().value;
+        chains.delete(k);
+        chat.deleteSession(v.session);
+      }
+    } else if (done.session) chat.deleteSession(done.session);
 
     const answer = typeof done.answer === "string" && done.answer.length >= raw.length ? done.answer : raw;
     const parsed = parseAnswer(answer, tools);
@@ -241,6 +296,18 @@ export function createBridge({ token, env = "production", model, smallModel, max
     usage.outputTokens += u.outputTokens || 0;
     usage.lastCost = done.cost?.total || 0;
     usage.cost = Math.round((usage.cost + usage.lastCost) * 1e6) / 1e6;
+    // A new prompt starts when the last message is the person's text, not tool results.
+    const last = body.messages?.at(-1);
+    const isNewPrompt =
+      last?.role === "user" &&
+      (typeof last.content === "string" || (last.content || []).some((b) => b?.type === "text" && !/^<system-reminder>/.test(b.text || "")));
+    const isSideRequest = /haiku/i.test(body.model || "") && !tools.length;
+    if (isNewPrompt && !isSideRequest) {
+      usage.promptCost = 0;
+      usage.promptRequests = 0;
+    }
+    usage.promptCost = Math.round((usage.promptCost + usage.lastCost) * 1e6) / 1e6;
+    usage.promptRequests++;
     const included = (done.cost?.total ?? 0) === 0 && done.cost != null;
     if (included && usage.freeCalls) {
       usage.freeCalls.used++;
@@ -250,6 +317,7 @@ export function createBridge({ token, env = "production", model, smallModel, max
     usage.history.push({
       at: new Date().toISOString(), model: openapiModel, inputTokens: u.inputTokens || 0,
       cachedInputTokens: cached, outputTokens: u.outputTokens || 0, cost: done.cost?.total ?? 0, included,
+      sentChars: message.length, reused,
     });
     if (usage.history.length > 50) usage.history.shift();
     usage.toolCalls += parsed.calls.length;
@@ -264,7 +332,8 @@ export function createBridge({ token, env = "production", model, smallModel, max
     log(
       `ok model=${openapiModel} in=${u.inputTokens || 0} cached=${cached} out=${u.outputTokens || 0} ` +
         `cost=${usage.lastCost} tools=${parsed.calls.map((c) => c.name).join(",") || "-"} ` +
-        `fail=${parsed.failures} stop=${stopReason} ${Date.now() - started}ms`,
+        `fail=${parsed.failures} stop=${stopReason} sent=${message.length}ch${reused ? " (session reused)" : ` prefix=${prefix.length}ch`} ` +
+        `${Date.now() - started}ms`,
     );
     if (debug) {
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -334,6 +403,10 @@ export function createBridge({ token, env = "production", model, smallModel, max
     }
   });
 
+  server.on("close", () => {
+    for (const { session } of chains.values()) chat.deleteSession(session);
+    chains.clear();
+  });
   return { server, usage };
 }
 
